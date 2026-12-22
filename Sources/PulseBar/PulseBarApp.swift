@@ -307,6 +307,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
         menu.addItem(.separator())
 
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let amItem = NSMenuItem(title: "打开活动监视器", action: #selector(menuOpenActivityMonitor), keyEquivalent: "")
         amItem.target = self
         menu.addItem(amItem)
@@ -331,6 +335,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
     @objc private func menuTriggerPresentation() { vm.switches.triggerScene(.presentation) }
     @objc private func menuTriggerCleanScreen() { vm.switches.triggerScene(.cleanScreen) }
     @objc private func menuLockScreen() { vm.switches.lockScreen() }
+    @objc private func menuCheckForUpdates() {
+        if let btn = statusItem.button {
+            vm.selectedTab = .settings
+            openPopover(relativeTo: btn)
+        }
+        vm.updater.checkForUpdates(silent: false)
+    }
     @objc private func menuOpenActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }

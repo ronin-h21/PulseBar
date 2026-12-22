@@ -162,8 +162,16 @@ struct PopoverRootView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 10.5, weight: .semibold))
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 10.5, weight: .semibold))
+                            if tab == .settings && vm.updater.hasUpdateAvailable {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .offset(x: 3.5, y: -2.5)
+                            }
+                        }
                         Text(tab.rawValue)
                             .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)

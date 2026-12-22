@@ -434,7 +434,7 @@ struct SettingsTab: View {
                         .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("PulseBar v2.2.3 · Liquid Glass")
+                        Text("PulseBar v\(AppUpdateController.currentVersion) · Liquid Glass")
                             .font(.system(size: 11.2, weight: .semibold))
                         Text(String(format: "自身占用 CPU %.1f%% · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
                             .font(.system(size: 10))
@@ -445,22 +445,55 @@ struct SettingsTab: View {
                     Spacer(minLength: 4)
 
                     Button {
+                        vm.updater.checkForUpdates(silent: false)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if case .checking = vm.updater.state {
+                                ProgressView().controlSize(.mini).frame(width: 10, height: 10)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            Text(vm.updater.isBusy ? "检查中" : "检查更新")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.updater.isBusy)
+
+                    Button {
                         vm.copyDiagnosticsReport()
                     } label: {
                         HStack(spacing: 3.5) {
                             Image(systemName: "doc.on.clipboard")
                                 .font(.system(size: 9.5, weight: .semibold))
-                            Text("复制诊断")
+                            Text("诊断")
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1)
                         }
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8.5)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 4.5)
                         .background(Color.primary.opacity(0.065), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .help("复制脱敏系统诊断报告到剪贴板")
                 }
+
+                updateStatusBanner
+
+                settingSwitchRow(
+                    title: "启动时自动检查更新（仅访问 GitHub Release）",
+                    isOn: Binding(
+                        get: { vm.updater.autoCheckOnLaunch },
+                        set: { vm.updater.autoCheckOnLaunch = $0 }
+                    )
+                )
 
                 Divider().opacity(0.28)
 
@@ -474,6 +507,110 @@ struct SettingsTab: View {
                 .font(.system(size: 10.2))
                 .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusBanner: some View {
+        switch vm.updater.state {
+        case .idle, .checking:
+            EmptyView()
+        case .upToDate(let v):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.green)
+                Text("当前已是最新版本 v\(v)")
+                    .font(.system(size: 10.2, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button("Release 页") {
+                    vm.updater.openReleasePage()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case .available(let version, _, _, _):
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("发现新版本 v\(version)")
+                        .font(.system(size: 10.8, weight: .semibold))
+                        .lineLimit(1)
+                    Text("SHA-256 校验 · 免弹窗原地更新")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("日志") {
+                    vm.updater.openReleasePage()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.07), in: Capsule())
+
+                Button {
+                    vm.updater.installAvailableUpdate()
+                } label: {
+                    Text("一键更新")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.green, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(Color.green.opacity(0.13), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .strokeBorder(Color.green.opacity(0.30), lineWidth: 0.7)
+            )
+        case .installing(let stage):
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.mini).frame(width: 12, height: 12)
+                Text(stage)
+                    .font(.system(size: 10.3, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("手动下载") {
+                    vm.updater.openReleasePage()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 

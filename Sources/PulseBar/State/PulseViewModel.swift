@@ -36,10 +36,11 @@ final class PulseViewModel {
     var cleanupTargets: [CleanupTarget] = []
     var launchItems: [BackgroundLaunchItem] = []
 
-    // Native System Switches, Battery Charge Limiter & Global Hotkeys (event-driven, zero daemon)
+    // Native System Switches, Battery Charge Limiter, Global Hotkeys & Native Updater (event-driven, zero daemon)
     let switches = SwitchController()
     let batteryLimit = BatteryChargeController()
     let hotkeys = GlobalHotkeyManager()
+    let updater = AppUpdateController()
 
     var isScanningCleanup = false
     var isScanningLaunchItems = false
@@ -300,6 +301,9 @@ final class PulseViewModel {
         self.batteryLimit.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
         }
+        self.updater.onToast = { [weak self] msg, icon, isErr in
+            self?.showToast(msg, icon: icon, isError: isErr)
+        }
         self.hotkeys.onTrigger = { [weak self] action in
             self?.handleGlobalHotkey(action)
         }
@@ -318,6 +322,13 @@ final class PulseViewModel {
             let needTherm = (!menuBarMinimalMode && (showTempInMenuBar || showBatInMenuBar)) || batteryLimit.isEnabled
             await pollFastMetrics(includeGPU: needGPU, includeThermal: needTherm, includeDisk: false)
             restartTimer()
+        }
+
+        if updater.autoCheckOnLaunch {
+            Task {
+                try? await Task.sleep(for: .seconds(8))
+                self.updater.checkForUpdates(silent: true)
+            }
         }
     }
 
@@ -640,7 +651,7 @@ final class PulseViewModel {
         }.joined(separator: "\n")
         let hiderGeo = onBarHiderDiagnosticsRequest?() ?? "n/a"
         let report = """
-        PulseBar v2.2.3 Diagnostics
+        PulseBar v\(AppUpdateController.currentVersion) Diagnostics
         Hardware: \(hardware.chipName) (\(hardware.coreCount) cores, \(Formatters.bytes(hardware.totalMemoryBytes, decimals: 0)))
         OS: \(hardware.macOSVersion)
         Footprint: \(Formatters.bytes(selfFootprint.memoryBytes)) | CPU \(String(format: "%.1f%%", selfFootprint.cpuPercent))
