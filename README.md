@@ -114,15 +114,31 @@
 
 ## 安装方式
 
-### 方式一：直接下载 DMG 安装包（推荐）
+### 方式一：一行命令免弹窗安装（推荐，自动校验 SHA-256）
+命令行 `curl` 下载不触发 macOS 浏览器隔离标记，装完直接启动，**零 Gatekeeper 警告弹窗**：
+```bash
+curl -fsSL https://raw.githubusercontent.com/ronin-h21/PulseBar/main/scripts/install.sh | bash
+```
+
+### 方式二：Homebrew Cask 安装与一键升级（免弹窗）
+```bash
+brew tap ronin-h21/tap
+brew install --cask --no-quarantine pulsebar
+```
+后续升级只需：
+```bash
+brew upgrade --cask pulsebar
+```
+
+### 方式三：直接下载 DMG 安装包
 1. 前往 [Releases 页面](https://github.com/ronin-h21/PulseBar/releases/latest) 下载 `PulseBar-x.x.x-arm64.dmg`。
 2. 双击打开 DMG，将 `PulseBar.app` 拖入 `Applications`（应用程序）文件夹。
-3. 由于开源免费版本采用本地 Ad-hoc 签名（未经过 Apple 付费开发者公证），首次打开若提示「无法验证开发者」或「已损坏」，在终端执行一行命令移除隔离属性即可正常使用：
+3. 由于开源免费版本采用本地 Ad-hoc 签名（未购买 Apple 开发者公证），若通过浏览器下载后首次打开提示「无法验证开发者」，执行以下命令移除隔离属性即可：
    ```bash
    xattr -cr /Applications/PulseBar.app && open /Applications/PulseBar.app
    ```
 
-### 方式二：从源码构建
+### 方式四：从源码构建
 环境要求：macOS 14.0+、Xcode Command Line Tools（Swift 5.10+）。
 
 ```bash

@@ -434,7 +434,7 @@ struct SettingsTab: View {
                         .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("PulseBar v2.2.2 · Liquid Glass")
+                        Text("PulseBar v2.2.3 · Liquid Glass")
                             .font(.system(size: 11.2, weight: .semibold))
                         Text(String(format: "自身占用 CPU %.1f%% · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
                             .font(.system(size: 10))

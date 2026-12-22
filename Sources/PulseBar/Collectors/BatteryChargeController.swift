@@ -46,9 +46,9 @@ enum SMCChargeCLI {
         case "allow":
             return applyCharging(conn: conn, inhibit: false) ? 0 : 1
         case "status":
-            if let info = keyInfo(conn: conn, key: "CHTE"), info.dataSize == 4 {
-                let raw = readBytes(conn: conn, key: "CHTE", size: 4) ?? []
-                let inhibited = raw.first == 0x01
+            if let info = keyInfo(conn: conn, key: "CHTE"), info.dataSize >= 1 && info.dataSize <= 4 {
+                let raw = readBytes(conn: conn, key: "CHTE", size: info.dataSize) ?? []
+                let inhibited = (raw.first ?? 0) != 0
                 print("CHTE:\(inhibited ? "inhibited" : "allowed")")
                 return 0
             }
@@ -62,6 +62,12 @@ enum SMCChargeCLI {
                 let raw = readBytes(conn: conn, key: "CH0B", size: info.dataSize) ?? []
                 let inhibited = (raw.first ?? 0) != 0
                 print("CH0B:\(inhibited ? "inhibited" : "allowed")")
+                return 0
+            }
+            if let info = keyInfo(conn: conn, key: "CH0I"), info.dataSize >= 1 {
+                let raw = readBytes(conn: conn, key: "CH0I", size: info.dataSize) ?? []
+                let inhibited = (raw.first ?? 0) != 0
+                print("CH0I:\(inhibited ? "inhibited" : "allowed")")
                 return 0
             }
             if let info = keyInfo(conn: conn, key: "BCLM"), info.dataSize >= 1 {
@@ -223,12 +229,14 @@ final class BatteryChargeController {
     private(set) var isChargingInhibited: Bool = false
     private(set) var activeSMCKey: String = ""
     private(set) var lastSMCProbeNote: String = ""
+    private(set) var isHardwareUnsupported: Bool = false
     private(set) var isConflictingAppRunning: Bool = false
     private(set) var isBusyAuthorizing: Bool = false
 
     var onToast: ((_ message: String, _ icon: String, _ isError: Bool) -> Void)? = nil
 
     private var lastAppliedInhibit: Bool? = nil
+    private var nextRetryAt: Date = .distantPast
     private var lastThermal = ThermalAndPowerMetrics()
 
     init() {
@@ -245,6 +253,7 @@ final class BatteryChargeController {
     }
 
     var statusLabel: String {
+        if isHardwareUnsupported { return "系统原生接管" }
         if !isEnabled { return "未开启" }
         if !isAuthorized { return "需授权" }
         if isTopUpActive { return "临时充满中" }
@@ -252,17 +261,26 @@ final class BatteryChargeController {
         return "充电中 · 上限 \(chargeLimit)%"
     }
 
+    func openSystemBatterySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func refreshAuthorizationState() {
         isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath) && isInstalledInApplications
         checkConflictingApps()
-        if isAuthorized && activeSMCKey.isEmpty {
+        if isAuthorized && activeSMCKey.isEmpty && !isHardwareUnsupported {
             Task.detached(priority: .utility) {
                 let res = Self.runSudoSMCOutput(action: "status")
                 let key = res.output.split(separator: ":").first.map(String.init) ?? ""
                 await MainActor.run {
                     self.lastSMCProbeNote = res.output.isEmpty ? "exit=\(res.exitCode)" : res.output
-                    if res.ok && !key.isEmpty && key != "UNSUPPORTED" {
+                    if res.exitCode == 4 || key == "UNSUPPORTED" {
+                        self.isHardwareUnsupported = true
+                    } else if res.ok && !key.isEmpty {
                         self.activeSMCKey = key
+                        self.isHardwareUnsupported = false
                     }
                 }
             }
@@ -288,7 +306,8 @@ final class BatteryChargeController {
             isTopUpActive = false
         }
 
-        guard isEnabled, isAuthorized else { return }
+        guard isEnabled, isAuthorized, !isHardwareUnsupported else { return }
+        if Date() < nextRetryAt { return }
 
         let shouldInhibit: Bool
         if isTopUpActive {
@@ -395,7 +414,9 @@ final class BatteryChargeController {
     // MARK: - Helper Execution
 
     private func applySMCDecision(inhibit: Bool, force: Bool) {
+        if isHardwareUnsupported { return }
         if !force, lastAppliedInhibit == inhibit { return }
+        if !force, Date() < nextRetryAt { return }
         lastAppliedInhibit = inhibit
         let action = inhibit ? "inhibit" : "allow"
 
@@ -404,6 +425,7 @@ final class BatteryChargeController {
             await MainActor.run {
                 if res.ok {
                     self.isChargingInhibited = inhibit
+                    self.nextRetryAt = .distantPast
                     let parts = res.output.split(separator: ":")
                     if parts.count >= 2 {
                         self.activeSMCKey = String(parts[1])
@@ -411,7 +433,15 @@ final class BatteryChargeController {
                     Self.logger.info("SMC battery charge state -> \(action) (\(self.activeSMCKey))")
                 } else {
                     self.lastAppliedInhibit = nil
-                    Self.logger.error("Failed to apply SMC battery state -> \(action)")
+                    self.lastSMCProbeNote = res.output.isEmpty ? "exit=\(res.exitCode)" : res.output
+                    if res.exitCode == 4 || res.output.contains("No writable AppleSMC") || res.output.contains("UNSUPPORTED") {
+                        // Hardware/macOS locked SMC charging keys — stop spawning sudo immediately (0% CPU!)
+                        self.isHardwareUnsupported = true
+                    } else {
+                        // Transient failure backoff: never tight-loop sudo
+                        self.nextRetryAt = Date().addingTimeInterval(60)
+                    }
+                    Self.logger.error("Failed to apply SMC battery state -> \(action): \(self.lastSMCProbeNote)")
                 }
             }
         }

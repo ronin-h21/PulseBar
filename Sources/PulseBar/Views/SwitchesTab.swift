@@ -176,7 +176,32 @@ struct SwitchesTab: View {
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                 }
 
-                if !bl.isAuthorized {
+                if bl.isHardwareUnsupported {
+                    HStack(spacing: 8) {
+                        Text("当前 macOS 已锁定 SMC 写键，请直接使用系统原生充电上限")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                        Spacer(minLength: 4)
+                        Button {
+                            bl.openSystemBatterySettings()
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("系统电池")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else if !bl.isAuthorized {
                     HStack(spacing: 8) {
                         Text("写入 AppleSMC 需一次性管理员授权（零常驻进程）")
                             .font(.system(size: 10))

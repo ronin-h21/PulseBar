@@ -86,13 +86,30 @@ final class MenuBarHiderController: NSObject {
             work()
             return
         }
+        let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         let savedLength = spacerItem.length
         spacerItem.length = Self.expandedSpacerLength
         work()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isEnabled, self.isCollapsed else { return }
-            self.spacerItem?.length = savedLength
+        DispatchQueue.main.asyncAfter(deadline: .now() + (osMajor >= 27 ? 0.14 : 0.02)) { [weak self] in
+            guard let self, self.isEnabled, self.isCollapsed,
+                  let toggleItem = self.toggleItem, let spacerItem = self.spacerItem else { return }
+            if osMajor >= 27 {
+                // Re-fit spacer to the new toggle.minX so macOS 27 MenuBarAgent never evicts it
+                self.applyCollapsedVisuals(toggleItem: toggleItem, spacerItem: spacerItem)
+            } else {
+                spacerItem.length = savedLength
+            }
         }
+    }
+
+    /// Compact geometry telemetry for copyDiagnosticsReport().
+    var diagnosticSummary: String {
+        func fmt(_ item: NSStatusItem?) -> String {
+            guard let f = item?.button?.window?.frame else { return "nil" }
+            return String(format: "(%.0f,%.0f %.0fx%.0f)", f.origin.x, f.origin.y, f.width, f.height)
+        }
+        let lenStr = spacerItem.map { String(format: "%.0f", $0.length) } ?? "nil"
+        return "spacerLen=\(lenStr) spacer=\(fmt(spacerItem)) toggle=\(fmt(toggleItem)) main=\(fmt(mainStatusItem))"
     }
 
     func disable() {
@@ -250,64 +267,95 @@ final class MenuBarHiderController: NSObject {
             return
         }
 
-        // macOS 27+ adaptive fit: avoids eviction while spanning full available width to push icons off
+        // macOS 27+ MenuBarAgent-aware adaptive fit:
+        // Never overshoot past the notch (auxRight.minX), because MenuBarAgent evicts oversized spacers
+        // into `<<` and lets hidden icons pop back out. Instead, anchor safely inside right-of-notch
+        // space, back off if a system pill (e.g. screen capture badge) steals width, then grow upward
+        // in fine steps until flush against `<<`.
         let toggleWin = toggleItem.button?.window
         let screen = toggleWin?.screen ?? NSScreen.main
         let anchorX = toggleWin?.frame.minX ?? (screen?.frame.maxX ?? 1512) - 400
-        let leftFloor: CGFloat = (screen?.frame.minX ?? 0) + 180
+        let auxRight = screen?.auxiliaryTopRightArea
+        let rightZoneLeft: CGFloat = auxRight?.minX ?? ((screen?.frame.minX ?? 0) + 260)
+        let availableGap = max(0, anchorX - rightZoneLeft)
 
-        let initialMax = max(120, min(1600, floor(anchorX - leftFloor)))
-        spacerItem.length = initialMax
-        Self.logger.info("macOS 27+ collapse initial fit=\(initialMax) anchorX=\(anchorX) leftFloor=\(leftFloor)")
+        if availableGap < 44 {
+            // Toggle is already right next to the notch / `<<`; keep a minimal spacer so it isn't evicted.
+            spacerItem.length = 8
+            Self.logger.info("macOS 27+ gap too narrow (\(availableGap)pt); keeping minimal spacer=8pt")
+            return
+        }
+
+        // Account for macOS 27 `<<` button (~32pt) + NSStatusItem horizontal padding (~16pt) + safety margin
+        let safeStart = max(16, min(1400, floor(availableGap - 56)))
+        spacerItem.length = safeStart
+        Self.logger.info("macOS 27+ collapse safeStart=\(safeStart) gap=\(availableGap) anchorX=\(anchorX) zoneLeft=\(rightZoneLeft)")
 
         collapseFitTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await Task.sleep(for: .milliseconds(55))
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, self.isEnabled, self.isCollapsed else { return }
 
             @MainActor
-            func isSpacerFitted(targetLen: CGFloat) -> Bool {
+            func isSpacerFitted() -> Bool {
                 guard let sw = spacerItem.button?.window,
                       let tw = toggleItem.button?.window else { return false }
                 let sf = sw.frame
                 let tf = tw.frame
-                // Fitted means: on-screen (y >= 0), width reflects target, and flush against toggle's left edge
+                // Fitted means: visible on-screen, stays right of the notch/zone floor, and sits flush against toggle
                 return sf.origin.y >= 0 &&
-                    sf.width >= targetLen - 4 &&
-                    abs(sf.maxX - tf.minX) <= 18
+                    sf.width >= 20 &&
+                    sf.minX >= rightZoneLeft - 6 &&
+                    abs(sf.maxX - tf.minX) <= 24
             }
 
-            if isSpacerFitted(targetLen: initialMax) {
-                let sf = spacerItem.button?.window?.frame ?? .zero
-                Self.logger.info("macOS 27+ fit OK at \(initialMax)pt frame=(\(sf.origin.x), \(sf.width))")
-                return
-            }
+            var currentLen = safeStart
+            var fitted = isSpacerFitted()
 
-            // Binary-search largest width that stays flush against toggle without getting evicted
-            var lo: CGFloat = 24
-            var hi: CGFloat = initialMax
-            var best: CGFloat = 24
-
-            for _ in 0..<6 {
-                guard !Task.isCancelled, self.isEnabled, self.isCollapsed else { return }
-                let mid = floor((lo + hi) / 2)
-                spacerItem.length = mid
-                try? await Task.sleep(for: .milliseconds(40))
-                if isSpacerFitted(targetLen: mid) {
-                    best = mid
-                    lo = mid + 6
-                } else {
-                    hi = mid - 6
+            // Phase A: Gentle backoff if an extra system indicator (e.g. screen recording pill) reduced free width
+            if !fitted {
+                for _ in 0..<8 {
+                    guard !Task.isCancelled, self.isEnabled, self.isCollapsed else { return }
+                    currentLen = max(12, currentLen - 28)
+                    spacerItem.length = currentLen
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if isSpacerFitted() {
+                        fitted = true
+                        break
+                    }
+                    if currentLen <= 12 { break }
                 }
-                if hi - lo < 10 { break }
+            }
+
+            // Phase B: Fine upward fill until flush against `<<` so zero 3rd-party icons can sneak in
+            var lastGoodLen = fitted ? currentLen : 12
+            if fitted {
+                for _ in 0..<8 {
+                    guard !Task.isCancelled, self.isEnabled, self.isCollapsed else { return }
+                    guard let sf = spacerItem.button?.window?.frame else { break }
+                    let remainingToLeftEdge = sf.minX - rightZoneLeft
+                    // Stop once remaining space left of spacer is <= 38pt (just enough for `<<`, < any icon + `<<`)
+                    if remainingToLeftEdge <= 38 { break }
+
+                    let step = min(24, max(8, floor(remainingToLeftEdge - 34)))
+                    let candidate = lastGoodLen + step
+                    spacerItem.length = candidate
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if isSpacerFitted() {
+                        lastGoodLen = candidate
+                    } else {
+                        spacerItem.length = lastGoodLen
+                        break
+                    }
+                }
+            } else {
+                spacerItem.length = lastGoodLen
             }
 
             guard !Task.isCancelled, self.isEnabled, self.isCollapsed else { return }
-            let finalLen = max(24, best - 4)
-            spacerItem.length = finalLen
             let sf = spacerItem.button?.window?.frame ?? .zero
             let tf = toggleItem.button?.window?.frame ?? .zero
-            Self.logger.info("macOS 27+ binary-fit settled len=\(finalLen) spacer=(\(sf.origin.x),\(sf.width)) toggleX=\(tf.minX)")
+            Self.logger.info("macOS 27+ settled len=\(lastGoodLen) fitted=\(fitted) spacer=(\(sf.origin.x),\(sf.width)) toggleX=\(tf.minX) zoneLeft=\(rightZoneLeft)")
         }
     }
 

@@ -110,6 +110,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
         vm.onBarHiderResetRequest = { [weak self] in
             self?.barHider.resetPositions()
         }
+        vm.onBarHiderDiagnosticsRequest = { [weak self] in
+            self?.barHider.diagnosticSummary ?? "nil"
+        }
         vm.onClosePopover = { [weak self] in
             self?.closePopover()
         }
@@ -230,8 +233,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         vm.onPopoverClosed()
 
-        // Immediately return freed MALLOC_SMALL / MALLOC_TINY arenas to the Darwin kernel
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        // Release SwiftUI hosting view graph & Liquid Glass IOSurface backing stores once close finishes
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            if let pop = self.popover, !pop.isShown {
+                pop.contentViewController = nil
+                self.popover = nil
+            }
             CATransaction.flush()
             malloc_zone_pressure_relief(nil, 0)
         }

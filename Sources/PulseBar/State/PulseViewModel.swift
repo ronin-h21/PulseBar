@@ -217,6 +217,7 @@ final class PulseViewModel {
     var onBarHiderConfigChange: ((Bool, Int) -> Void)? = nil
     var onBarHiderToggleRequest: (() -> Void)? = nil
     var onBarHiderResetRequest: (() -> Void)? = nil
+    var onBarHiderDiagnosticsRequest: (() -> String)? = nil
     var onClosePopover: (() -> Void)? = nil {
         didSet { switches.onClosePopover = onClosePopover }
     }
@@ -450,10 +451,11 @@ final class PulseViewModel {
                 if self.isSleeping && self.pauseOnSleep { return }
                 self.tickCount += 1
 
-                let needGPU = self.isPopoverOpen || (!self.menuBarMinimalMode && self.showGPUInMenuBar)
-                let needBatteryCheck = self.batteryLimit.isEnabled && (self.tickCount % 10 == 0)
-                let needThermal = self.isPopoverOpen || (!self.menuBarMinimalMode && (self.showTempInMenuBar || self.showBatInMenuBar)) || needBatteryCheck
-                let needDisk = self.isPopoverOpen && (self.tickCount % 3 == 0)
+                let isOverviewVisible = self.isPopoverOpen && self.selectedTab == .overview
+                let needGPU = isOverviewVisible || (!self.menuBarMinimalMode && self.showGPUInMenuBar)
+                let needBatteryCheck = self.batteryLimit.isEnabled && !self.batteryLimit.isHardwareUnsupported && (self.tickCount % 10 == 0)
+                let needThermal = isOverviewVisible || (!self.menuBarMinimalMode && (self.showTempInMenuBar || self.showBatInMenuBar)) || needBatteryCheck
+                let needDisk = isOverviewVisible && (self.tickCount % 3 == 0)
 
                 await self.pollFastMetrics(
                     includeGPU: needGPU,
@@ -636,14 +638,15 @@ final class PulseViewModel {
         let screensDesc = NSScreen.screens.enumerated().map { idx, s in
             "Screen \(idx): frame=\(s.frame) auxRight=\(String(describing: s.auxiliaryTopRightArea))"
         }.joined(separator: "\n")
+        let hiderGeo = onBarHiderDiagnosticsRequest?() ?? "n/a"
         let report = """
-        PulseBar v2.2.2 Diagnostics
+        PulseBar v2.2.3 Diagnostics
         Hardware: \(hardware.chipName) (\(hardware.coreCount) cores, \(Formatters.bytes(hardware.totalMemoryBytes, decimals: 0)))
         OS: \(hardware.macOSVersion)
         Footprint: \(Formatters.bytes(selfFootprint.memoryBytes)) | CPU \(String(format: "%.1f%%", selfFootprint.cpuPercent))
         Network: \(network.primaryInterface) IP=\(network.localIPv4) Proxy=\(network.proxySummary)
-        BatteryLimit: enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
-        BarHider: enabled=\(barHiderEnabled) collapsed=\(barHiderIsCollapsed) nativeMenuBarAgent=\(hasSystemNativeBarHider)
+        BatteryLimit: enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) unsupported=\(batteryLimit.isHardwareUnsupported) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
+        BarHider: enabled=\(barHiderEnabled) collapsed=\(barHiderIsCollapsed) nativeMenuBarAgent=\(hasSystemNativeBarHider) \(hiderGeo)
         \(screensDesc)
         """
         NSPasteboard.general.clearContents()
