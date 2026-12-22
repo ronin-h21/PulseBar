@@ -1,0 +1,151 @@
+<div align="center">
+
+# PulseBar
+
+**极致轻量（~15 MB 内存 / 0.1% CPU）的 macOS 原生全能状态栏工作台**
+
+*100% Pure Swift (AppKit + SwiftUI) · Zero Third-Party Dependencies · Liquid Glass UI*
+
+[![macOS](https://img.shields.io/badge/macOS-14.0%2B%20(Sonoma%20%E2%80%93%2027)-000000?logo=apple&logoColor=white)](https://github.com/ronin-h21/PulseBar/releases)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M1%20%E2%80%93%20M5-blue?logo=apple&logoColor=white)](https://github.com/ronin-h21/PulseBar/releases)
+[![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?logo=swift&logoColor=white)](Package.swift)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+
+用一个 **15 MB** 的原生应用，同时替代 **iStat Menus / eul + One Switch + AlDente + Hidden Bar + 清理工具**。
+
+[下载最新版 DMG](https://github.com/ronin-h21/PulseBar/releases/latest) · [功能亮点](#核心功能) · [从源码构建](#从源码构建) · [兼容性与排查](#兼容性与常见说明)
+
+</div>
+
+---
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/screenshots/menubar-styles.png" alt="PulseBar Menu Bar Optical Alignment" width="760" />
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-dark.png" alt="总览 Dark" width="380" /><br/>
+      <sub><b>系统总览（深色液态玻璃）</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/overview-light.png" alt="总览 Light" width="380" /><br/>
+      <sub><b>系统总览（浅色液态玻璃）</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/workloads-dark.png" alt="负载与端口" width="380" /><br/>
+      <sub><b>AI 模型 / 容器 / 监听端口 / 进程</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/switches-dark.png" alt="快捷开关与场景" width="380" /><br/>
+      <sub><b>快捷开关 / 场景 / 蓝牙 / 智能防休眠</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/cleanup-dark.png" alt="清理与后台审计" width="380" /><br/>
+      <sub><b>安全缓存清理 & LaunchAgent 后台审计</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-dark.png" alt="设置与电池管控" width="380" /><br/>
+      <sub><b>状态栏自定义 / 电池 80% 限充 / 图标收纳</b></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 为什么做 PulseBar？
+
+许多 macOS 状态栏工具要么基于 Electron/WebView 动辄占用数百 MB 内存，要么为了实现监控、开关、电池限充、图标隐藏而同时驻留 4~5 个独立后台进程。
+
+**PulseBar** 完全使用原生 Swift + CoreText + IOKit + Mach 内核 API 编写，**零第三方依赖、零后台常驻守护进程**：
+
+| 对比维度 | 传统多工具组合 (监控 + 开关 + 限充 + 隐藏) | **PulseBar v2.2** |
+| :--- | :--- | :--- |
+| **常驻物理内存 (`phys_footprint`)** | 180 ~ 400+ MB（多进程叠加） | **~15 MB**（面板打开仍控制在 ~30 MB） |
+| **空闲 CPU 占用** | 1.5% ~ 5% | **0.0% ~ 0.1%**（`DispatchSourceTimer` 500ms 节能合并） |
+| **第三方依赖 / 运行时** | Electron / Chromium / 多个 Helper Daemon | **0 个第三方包，纯 Swift 原生单文件** |
+| **状态栏排版精度** | 易重叠、错位、深浅模式反差差 | **CoreText 像素级光学基线对齐**，自适应深浅色 |
+| **系统安全边界** | 常驻 root Daemon 或宽泛权限 | **最小权限原则**（电池限充仅授权单二进制固定子命令） |
+
+---
+
+## 核心功能
+
+### 1. 硬件遥测与光学对齐状态栏
+- **全指标零 sudo 采集**：CPU 分核负载、内存压力与 Swap、Apple Silicon GPU 利用率与 VRAM（`IOAccelerator`）、SoC 64 路温度传感器（`IOHIDEventSystemClient`）、风扇转速与整机功耗（`AppleSMC`）、实时网速与局域网 IP / 系统代理状态。
+- **模块化状态栏**：支持「精简指标」「全能单行」「网速优先」「极简图标」预设，也可自由勾选 `CPU / MEM / GPU / TMP / BAT / ↓NET` 任意组合；CoreText 精确计算图标与数字 Cap-Height 光学中心，零错位、零重叠。
+- **网络快查抽屉**：点击网络卡片展开 `en0` 内网 IP（一键复制）、系统 HTTP/SOCKS 代理状态与一键刷新 DNS 缓存（`dscacheutil`）。
+
+### 2. AI 模型、容器、端口与进程工作台
+- **Ollama 监控与释放**：实时查看已加载到本地显存的大模型、量化精度与上下文长度，一键卸载释放显存。
+- **Docker / OrbStack / Rancher 容器管理**：查看运行中容器状态，一键启停。
+- **监听端口快查（开发者利器）**：按需扫描 TCP `LISTEN` 端口（高亮 `:3000 / :5173 / :8000 / :11434` 等开发端口），支持一键在浏览器打开或终止占用进程。
+- **高占用进程治理**：支持按 CPU / 内存排序，保护系统关键进程，采用 36×36px 降采样图标缓存防止内存膨胀。
+
+### 3. 系统快捷开关、场景与全局快捷键
+- **8 项零延迟原生开关**：防休眠（支持定时 `30m / 1h / 2h / 4h / ∞`）、深色模式（`SkyLight`）、夜览（`CoreBrightness` 含色温滑块）、隐藏桌面图标、自动隐藏 Dock、显示隐藏文件、系统静音、麦克风静音。
+- **3 大一键场景**：
+  - **演示模式**（可逆：开启防休眠 + 隐藏桌面 + 静音，结束一键还原）
+  - **智能防休眠**（自动感知会议应用、Ollama 推理或 >5 MB/s 下载，自动维持亮屏）
+  - **擦屏模式**（多屏纯黑遮罩，双击或 `ESC` 退出并立即释放显存）
+- **蓝牙音频一键连断**（`IOBluetooth`）+ **零辅助功能权限全局快捷键**（`⌃⌥M` 静音麦克风、`⌃⌥K` 防休眠、`⌃⌥D` 深色模式、`⌃⌥C` 擦屏）。
+
+### 4. 电池 80% 充电上限管控（免常驻守护进程）
+- 通过原生 80-byte C ABI 直接读写 AppleSMC 充电控制键：自动兼容 `CHTE`（macOS 26/27 Apple Silicon）、`CHWA`（M3/M4/M5 硬件 80% 键）、`CH0B/CH0C`（macOS 14/15）与 `BCLM`（Intel Mac）。
+- 支持自定义充电上限（`75% / 80% / 85% / 90%`）、**防反复微充回差（Sailing Mode `-3% / -5% / -8%`）**、一键临时充满 100%、冲突检测（AlDente / Battery Toolkit）及退出自动恢复充电。
+- **安全授权机制**：首次开启时，向 `/etc/sudoers.d/pulsebar-battery` 写入经 `visudo -cf` 校验的最小权限规则，仅允许免密调用 `/Applications/PulseBar.app/Contents/MacOS/PulseBar --smc-charge <allow|inhibit|status>`，无任何后台 root 守护进程。
+
+### 5. 安全清理与后台启动项审计
+- **白名单安全清理**：仅扫描第三方应用缓存、开发者缓存（Homebrew / pip / npm / SwiftPM / DerivedData）与用户日志，严格跳过 Apple 系统受保护缓存。
+- **LaunchAgent / LaunchDaemon 审计**：列出第三方开机驻留与后台更新服务，清晰标注常见冗余项并支持安全启停。
+
+### 6. 菜单栏图标收纳与双屏保护
+- 原生双 `NSStatusItem` 分隔线折叠（`‹/›` 与 `│`），支持自动折叠计时、双屏同屏边界校验（防止副屏误吞主图标）。
+- 自动检测 macOS 27 原生 `com.apple.MenuBarAgent`（`<< / >>`）状态并提供协同引导。
+
+---
+
+## 安装方式
+
+### 方式一：直接下载 DMG 安装包（推荐）
+1. 前往 [Releases 页面](https://github.com/ronin-h21/PulseBar/releases/latest) 下载 `PulseBar-x.x.x-arm64.dmg`。
+2. 双击打开 DMG，将 `PulseBar.app` 拖入 `Applications`（应用程序）文件夹。
+3. 由于开源免费版本采用本地 Ad-hoc 签名（未经过 Apple 付费开发者公证），首次打开若提示「无法验证开发者」或「已损坏」，在终端执行一行命令移除隔离属性即可正常使用：
+   ```bash
+   xattr -cr /Applications/PulseBar.app && open /Applications/PulseBar.app
+   ```
+
+### 方式二：从源码构建
+环境要求：macOS 14.0+、Xcode Command Line Tools（Swift 5.10+）。
+
+```bash
+git clone git@github.com:ronin-h21/PulseBar.git
+cd PulseBar
+./scripts/package.sh
+cp -R PulseBar.app /Applications/
+open /Applications/PulseBar.app
+```
+
+---
+
+## 兼容性与常见说明
+
+| 项目 | 支持情况 |
+| :--- | :--- |
+| **系统版本** | macOS 14 (Sonoma) / 15 (Sequoia) / 26 / 27 |
+| **芯片架构** | Apple Silicon（M1 / M2 / M3 / M4 / M5）完整支持；Intel Mac 支持基础遥测、开关与 `BCLM` 限充 |
+| **隐私承诺** | **100% 本地离线运行**，不收集任何遥测数据，除本机 `127.0.0.1:11434`（Ollama）外不发起任何网络请求 |
+| **诊断排查** | 在「设置 → 关于与诊断」中可一键复制脱敏诊断报告，或通过 `log show --predicate 'subsystem == "com.pulsebar.app"' --last 10m` 查看运行日志 |
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。欢迎提交 Issue 或 Pull Request！

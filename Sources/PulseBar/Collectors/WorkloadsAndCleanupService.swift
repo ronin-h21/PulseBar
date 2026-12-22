@@ -1,0 +1,623 @@
+import Foundation
+import AppKit
+
+final class WorkloadsAndCleanupService {
+    private let protectedExactNames: Set<String> = [
+        "kernel_task", "launchd", "WindowServer", "loginwindow",
+        "PulseBar", "SystemUIServer", "Dock", "Finder", "ControlCenter",
+        "mds", "mds_stores", "logd", "runningboardd", "opendirectoryd", "notifyd"
+    ]
+
+    // MARK: - Top Processes
+
+    func fetchProcesses() -> [ProcessEntry] {
+        guard let output = runSubprocess("/bin/ps", arguments: ["-axo", "pid,%cpu,rss,comm"], timeout: 3.0) else {
+            return []
+        }
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var entries: [ProcessEntry] = []
+        let lines = output.split(separator: "\n").dropFirst()
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+            guard parts.count == 4,
+                  let pid = Int32(parts[0]),
+                  let cpu = Double(parts[1]),
+                  let rssKB = UInt64(parts[2]) else { continue }
+
+            let commPath = String(parts[3])
+            let displayName = cleanProcessName(from: commPath)
+            // Use exact Activity Monitor phys_footprint when permitted, fallback to RSS for root daemons
+            let memBytes = processPhysicalFootprint(pid: pid) ?? (rssKB * 1024)
+            let isProtected = pid == myPID ||
+                pid <= 1 ||
+                protectedExactNames.contains(displayName) ||
+                commPath.hasPrefix("/System/") ||
+                commPath.hasPrefix("/usr/libexec/") ||
+                commPath.hasPrefix("/usr/sbin/") ||
+                commPath.hasPrefix("/sbin/")
+
+            entries.append(ProcessEntry(
+                id: pid,
+                name: displayName,
+                path: commPath,
+                cpuPercent: cpu,
+                rssBytes: memBytes,
+                isProtected: isProtected
+            ))
+        }
+
+        return entries
+    }
+
+    private func processPhysicalFootprint(pid: Int32) -> UInt64? {
+        var rinfo = rusage_info_v4()
+        let res = withUnsafeMutablePointer(to: &rinfo) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, rptr)
+            }
+        }
+        return (res == 0 && rinfo.ri_phys_footprint > 0) ? rinfo.ri_phys_footprint : nil
+    }
+
+    func terminateProcess(pid: Int32, force: Bool = false) -> Bool {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            return force ? app.forceTerminate() : app.terminate()
+        }
+        let sig: Int32 = force ? SIGKILL : SIGTERM
+        return kill(pid, sig) == 0
+    }
+
+    private func cleanProcessName(from path: String) -> String {
+        let last = (path as NSString).lastPathComponent
+        if path.contains(".app/") {
+            if let range = path.range(of: ".app") {
+                let prefix = String(path[..<range.lowerBound])
+                let appName = (prefix as NSString).lastPathComponent
+                if !appName.isEmpty && !appName.contains("Helper") && !appName.contains("XPC") {
+                    return appName
+                }
+            }
+        }
+        return last.isEmpty ? path : last
+    }
+
+    // MARK: - Ollama API
+
+    private struct OllamaPSResponse: Decodable {
+        struct Model: Decodable {
+            struct Details: Decodable {
+                let parameter_size: String?
+                let quantization_level: String?
+            }
+            let name: String
+            let size: UInt64?
+            let size_vram: UInt64?
+            let context_length: Int?
+            let details: Details?
+        }
+        let models: [Model]?
+    }
+
+    func fetchOllamaStatus() async -> (isReachable: Bool, models: [OllamaModelEntry]) {
+        guard let url = URL(string: "http://127.0.0.1:11434/api/ps") else { return (false, []) }
+        var req = URLRequest(url: url, timeoutInterval: 1.5)
+        req.httpMethod = "GET"
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return (false, []) }
+            let decoded = try JSONDecoder().decode(OllamaPSResponse.self, from: data)
+            let models = (decoded.models ?? []).map { m in
+                OllamaModelEntry(
+                    name: m.name,
+                    sizeBytes: m.size ?? 0,
+                    vramBytes: m.size_vram ?? m.size ?? 0,
+                    parameterSize: m.details?.parameter_size ?? "",
+                    quantization: m.details?.quantization_level ?? "",
+                    contextLength: m.context_length ?? 0
+                )
+            }
+            return (true, models)
+        } catch {
+            return (false, [])
+        }
+    }
+
+    func unloadOllamaModel(name: String) async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:11434/api/generate") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 5.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = ["model": name, "keep_alive": 0]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Docker Containers
+
+    private func resolveDockerPath() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/usr/local/bin/docker",
+            "/opt/homebrew/bin/docker",
+            "/Applications/Docker.app/Contents/Resources/bin/docker",
+            "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
+            "\(home)/.orbstack/bin/docker",
+            "\(home)/.rd/bin/docker",
+            "/Applications/Rancher Desktop.app/Contents/Resources/resources/darwin/bin/docker"
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func fetchDockerContainers() -> [DockerContainerEntry] {
+        guard let dockerPath = resolveDockerPath() else { return [] }
+        guard let output = runSubprocess(
+            dockerPath,
+            arguments: ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.State}}"],
+            timeout: 2.5
+        ) else {
+            return []
+        }
+
+        var result: [DockerContainerEntry] = []
+        for line in output.split(separator: "\n") {
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard cols.count >= 5 else { continue }
+            result.append(DockerContainerEntry(
+                id: cols[0],
+                name: cols[1],
+                image: cols[2],
+                status: cols[3],
+                isRunning: cols[4].lowercased() == "running"
+            ))
+        }
+        return result.sorted { $0.isRunning && !$1.isRunning }
+    }
+
+    func dockerContainerAction(id: String, action: String) -> Bool {
+        guard let dockerPath = resolveDockerPath() else { return false }
+        return runSubprocess(dockerPath, arguments: [action, id], timeout: 10.0) != nil
+    }
+
+    // MARK: - Local Listening Ports (On-Demand Dev Port Monitor, Zero Idle Overhead)
+
+    func fetchListeningPorts() -> [ListeningPortEntry] {
+        guard let output = runSubprocess("/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout: 2.5) else {
+            return []
+        }
+
+        let devPriorityPorts: Set<Int> = [
+            3000, 3001, 4000, 4200, 5000, 5173, 5174, 5432, 6379,
+            7860, 8000, 8080, 8081, 8888, 9000, 9090, 11434, 27017
+        ]
+
+        var currentPID: Int32 = 0
+        var currentCmd: String = ""
+        var seen = Set<String>()
+        var results: [ListeningPortEntry] = []
+
+        for rawLine in output.split(separator: "\n") {
+            guard let first = rawLine.first else { continue }
+            let val = String(rawLine.dropFirst())
+            switch first {
+            case "p":
+                currentPID = Int32(val) ?? 0
+            case "c":
+                currentCmd = val.replacingOccurrences(of: "\\x20", with: " ")
+            case "n":
+                // Examples: "*:3000", "127.0.0.1:11434", "[::1]:5173"
+                guard let colonIdx = val.lastIndex(of: ":") else { continue }
+                let portStr = String(val[val.index(after: colonIdx)...])
+                guard let port = Int(portStr), port > 0, currentPID > 1 else { continue }
+                let addr = String(val[..<colonIdx])
+                let key = "\(currentPID)-\(port)"
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+
+                // Skip internal Apple system daemons
+                let lower = currentCmd.lowercased()
+                if lower == "controlce" || lower == "rapportd" || lower == "airplayxp" || lower == "mDNSResponder".lowercased() {
+                    continue
+                }
+
+                let isDev = devPriorityPorts.contains(port) || (port >= 3000 && port <= 12000)
+                results.append(ListeningPortEntry(
+                    port: port,
+                    pid: currentPID,
+                    processName: currentCmd,
+                    address: addr == "*" ? "0.0.0.0" : addr,
+                    isDevPort: isDev
+                ))
+            default:
+                break
+            }
+        }
+
+        return results.sorted { lhs, rhs in
+            if lhs.isDevPort != rhs.isDevPort { return lhs.isDevPort }
+            return lhs.port < rhs.port
+        }
+    }
+
+    func flushDNSCache() -> Bool {
+        runSubprocess("/usr/bin/dscacheutil", arguments: ["-flushcache"], timeout: 3.0) != nil
+    }
+
+    // MARK: - Cleanup Scanner & Safe Cleaner
+
+    func scanCleanupTargets() -> [CleanupTarget] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let fm = FileManager.default
+        var targets: [CleanupTarget] = []
+
+        // 1. Trash (detect macOS TCC / Full Disk Access cleanly)
+        let trashPath = "\(home)/.Trash"
+        var trashNeedsFDA = false
+        var trashSize: UInt64 = 0
+        do {
+            _ = try fm.contentsOfDirectory(atPath: trashPath)
+            trashSize = directorySize(atPath: trashPath)
+        } catch {
+            trashNeedsFDA = true
+        }
+        targets.append(CleanupTarget(
+            id: "trash",
+            title: "系统废纸篓",
+            subtitle: trashNeedsFDA ? "受 macOS 隐私保护，授权完全磁盘访问后可扫描与清空" : "清空 ~/.Trash 中已删除文件",
+            icon: "trash",
+            paths: [trashPath],
+            sizeBytes: trashSize,
+            category: .trash,
+            requiresFullDiskAccess: trashNeedsFDA
+        ))
+
+        // 2. Third-party User App Caches (skip com.apple.* & critical system caches)
+        let cachesRoot = "\(home)/Library/Caches"
+        let safeCachePaths = safeThirdPartyCachePaths(in: cachesRoot)
+        let safeCacheSize = safeCachePaths.reduce(UInt64(0)) { $0 + directorySize(atPath: $1) }
+        targets.append(CleanupTarget(
+            id: "app_caches",
+            title: "第三方应用缓存",
+            subtitle: "跳过 Apple 系统缓存，安全清理应用临时缓存",
+            icon: "internaldrive",
+            paths: safeCachePaths,
+            sizeBytes: safeCacheSize,
+            category: .cache
+        ))
+
+        // 3. Developer & Package Manager Caches
+        let devCandidates = [
+            "\(home)/Library/Caches/Homebrew",
+            "\(home)/Library/Caches/pip",
+            "\(home)/Library/Caches/uv",
+            "\(home)/.npm/_cacache",
+            "\(home)/Library/Caches/org.swift.swiftpm",
+            "\(home)/Library/Developer/Xcode/DerivedData"
+        ].filter { fm.fileExists(atPath: $0) }
+        let devSize = devCandidates.reduce(UInt64(0)) { $0 + directorySize(atPath: $1) }
+        targets.append(CleanupTarget(
+            id: "dev_caches",
+            title: "开发与包管理缓存",
+            subtitle: "Homebrew / pip / npm / SwiftPM / DerivedData",
+            icon: "hammer",
+            paths: devCandidates,
+            sizeBytes: devSize,
+            category: .devCache
+        ))
+
+        // 4. User Logs
+        var logPaths: [String] = []
+        let userLogs = "\(home)/Library/Logs"
+        if fm.fileExists(atPath: userLogs) {
+            logPaths.append(userLogs)
+        }
+        let logSize = logPaths.reduce(UInt64(0)) { $0 + directorySize(atPath: $1) }
+        targets.append(CleanupTarget(
+            id: "user_logs",
+            title: "应用与服务日志",
+            subtitle: "清理 ~/Library/Logs 中的应用与后台累积日志",
+            icon: "doc.text",
+            paths: logPaths,
+            sizeBytes: logSize,
+            category: .log
+        ))
+
+        return targets
+    }
+
+    func cleanTarget(_ target: CleanupTarget) -> UInt64 {
+        let fm = FileManager.default
+        var freed: UInt64 = 0
+
+        for path in target.paths {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+
+            if target.category == .log && !isDir.boolValue {
+                // Safely truncate active log files so running daemons keep writing smoothly
+                let before = fileSize(atPath: path)
+                if truncate(path, 0) == 0 {
+                    freed += before
+                }
+                continue
+            }
+
+            if isDir.boolValue {
+                if target.id == "trash" || target.id == "user_logs" {
+                    // Clean contents inside folder, keep folder itself
+                    if let children = try? fm.contentsOfDirectory(atPath: path) {
+                        for child in children {
+                            let childPath = (path as NSString).appendingPathComponent(child)
+                            let sz = directorySize(atPath: childPath)
+                            if (try? fm.removeItem(atPath: childPath)) != nil {
+                                freed += sz
+                            }
+                        }
+                    }
+                } else {
+                    // Remove individual cache folder contents
+                    if let children = try? fm.contentsOfDirectory(atPath: path) {
+                        for child in children {
+                            let childPath = (path as NSString).appendingPathComponent(child)
+                            let sz = directorySize(atPath: childPath)
+                            if (try? fm.removeItem(atPath: childPath)) != nil {
+                                freed += sz
+                            }
+                        }
+                    }
+                }
+            } else {
+                let sz = fileSize(atPath: path)
+                if (try? fm.removeItem(atPath: path)) != nil {
+                    freed += sz
+                }
+            }
+        }
+
+        return freed
+    }
+
+    private func safeThirdPartyCachePaths(in root: String) -> [String] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+        let excludedPrefixes = [
+            "com.apple.", "CloudKit", "FamilyCircle", "GeoServices",
+            "Homebrew", "pip", "uv", "org.swift.swiftpm", "PulseBar"
+        ]
+        return items.compactMap { name in
+            if name.hasPrefix(".") { return nil }
+            for prefix in excludedPrefixes where name.hasPrefix(prefix) || name == prefix {
+                return nil
+            }
+            return (root as NSString).appendingPathComponent(name)
+        }
+    }
+
+    private func fileSize(atPath path: String) -> UInt64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? UInt64 else { return 0 }
+        return size
+    }
+
+    private func directorySize(atPath path: String) -> UInt64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            return fileSize(atPath: path)
+        }
+        guard let enumerator = fm.enumerator(
+            at: URL(fileURLWithPath: path),
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey],
+            options: [.skipsPackageDescendants]
+        ) else { return 0 }
+
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
+                  values.isRegularFile == true else { continue }
+            total += UInt64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    // MARK: - Background LaunchItems Auditor
+
+    func scanLaunchItems() -> [BackgroundLaunchItem] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let uid = getuid()
+
+        // Parse BOTH user and system disabled overrides (both work without sudo!)
+        let userDisabled = parseDisabledLabels(
+            from: runSubprocess("/bin/launchctl", arguments: ["print-disabled", "user/\(uid)"], timeout: 2.0) ?? ""
+        )
+        let systemDisabled = parseDisabledLabels(
+            from: runSubprocess("/bin/launchctl", arguments: ["print-disabled", "system"], timeout: 2.0) ?? ""
+        )
+
+        let launchListOutput = runSubprocess("/bin/launchctl", arguments: ["list"], timeout: 2.0) ?? ""
+        var runningLabels = Set<String>()
+        for line in launchListOutput.split(separator: "\n") {
+            let cols = line.split(separator: "\t")
+            if cols.count >= 3, cols[0] != "-" {
+                runningLabels.insert(String(cols[2]))
+            }
+        }
+
+        let psOutput = runSubprocess("/bin/ps", arguments: ["-axo", "comm"], timeout: 2.0) ?? ""
+
+        let locations: [(String, LaunchItemScope)] = [
+            ("\(home)/Library/LaunchAgents", .userAgent),
+            ("/Library/LaunchAgents", .globalAgent),
+            ("/Library/LaunchDaemons", .globalDaemon)
+        ]
+
+        var items: [BackgroundLaunchItem] = []
+        let fm = FileManager.default
+
+        for (dir, scope) in locations {
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for file in files where file.hasSuffix(".plist") {
+                let fullPath = (dir as NSString).appendingPathComponent(file)
+                guard let data = fm.contents(atPath: fullPath),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                    continue
+                }
+                let label = (plist["Label"] as? String) ?? file.replacingOccurrences(of: ".plist", with: "")
+                let isThirdParty = !label.hasPrefix("com.apple.")
+                guard isThirdParty else { continue }
+
+                var prog = (plist["Program"] as? String) ?? ""
+                if prog.isEmpty, let args = plist["ProgramArguments"] as? [String], let first = args.first {
+                    prog = first
+                }
+
+                let domainDisabled = (scope == .globalDaemon) ? systemDisabled : userDisabled
+                let isDisabled = domainDisabled.contains(label) || (plist["Disabled"] as? Bool == true)
+                let isRunning: Bool = {
+                    if isDisabled { return false }
+                    if runningLabels.contains(label) { return true }
+                    if !prog.isEmpty && psOutput.contains((prog as NSString).lastPathComponent) {
+                        return true
+                    }
+                    return false
+                }()
+
+                let status: LaunchItemStatus = isDisabled ? .disabled : (isRunning ? .running : .idle)
+                let (friendly, redundant, note) = classifyLaunchItem(label: label)
+
+                items.append(BackgroundLaunchItem(
+                    label: label,
+                    displayName: friendly,
+                    plistPath: fullPath,
+                    scope: scope,
+                    status: status,
+                    isThirdParty: true,
+                    isLikelyRedundant: redundant,
+                    note: note
+                ))
+            }
+        }
+
+        return items.sorted { lhs, rhs in
+            let lActionable = lhs.isLikelyRedundant && lhs.status != .disabled
+            let rActionable = rhs.isLikelyRedundant && rhs.status != .disabled
+            if lActionable != rActionable { return lActionable }
+            if lhs.status == .running && rhs.status != .running { return true }
+            if lhs.status != .running && rhs.status == .running { return false }
+            if lhs.status != .disabled && rhs.status == .disabled { return true }
+            if lhs.status == .disabled && rhs.status != .disabled { return false }
+            return lhs.displayName < rhs.displayName
+        }
+    }
+
+    private func parseDisabledLabels(from output: String) -> Set<String> {
+        var result = Set<String>()
+        for line in output.split(separator: "\n") where line.contains("=> disabled") {
+            if let firstQuote = line.firstIndex(of: "\"") {
+                let rest = line[line.index(after: firstQuote)...]
+                if let endQuote = rest.firstIndex(of: "\"") {
+                    result.insert(String(rest[..<endQuote]))
+                }
+            }
+        }
+        return result
+    }
+
+    func batchSudoDisableCommand(for items: [BackgroundLaunchItem]) -> String {
+        items.map { sudoDisableCommand(for: $0) }.joined(separator: "\n")
+    }
+
+    func toggleUserLaunchItem(_ item: BackgroundLaunchItem) -> Bool {
+        guard item.scope == .userAgent else { return false }
+        let uid = getuid()
+        if item.status == .disabled {
+            _ = runSubprocess("/bin/launchctl", arguments: ["enable", "gui/\(uid)/\(item.label)"], timeout: 3.0)
+            _ = runSubprocess("/bin/launchctl", arguments: ["bootstrap", "gui/\(uid)", item.plistPath], timeout: 3.0)
+            return true
+        } else {
+            _ = runSubprocess("/bin/launchctl", arguments: ["bootout", "gui/\(uid)", item.plistPath], timeout: 3.0)
+            _ = runSubprocess("/bin/launchctl", arguments: ["disable", "gui/\(uid)/\(item.label)"], timeout: 3.0)
+            return true
+        }
+    }
+
+    func sudoDisableCommand(for item: BackgroundLaunchItem) -> String {
+        let domain = item.scope == .globalDaemon ? "system" : "gui/\(getuid())"
+        return "sudo launchctl bootout \(domain) '\(item.plistPath)' 2>/dev/null; sudo launchctl disable \(domain)/\(item.label)"
+    }
+
+    private func classifyLaunchItem(label: String) -> (name: String, redundant: Bool, note: String) {
+        let l = label.lowercased()
+        if l.contains("lemon") {
+            return ("腾讯柠檬清理 (\(shortLabel(label)))", true, "常驻后台/清理守护进程，不常用建议禁用")
+        }
+        if l.contains("adobe") {
+            return ("Adobe 后台更新 (\(shortLabel(label)))", true, "Adobe Acrobat 自动更新与特权助手")
+        }
+        if l.contains("google") || l.contains("keystone") {
+            return ("Google 自动更新 (\(shortLabel(label)))", true, "Chrome 后台静默更新服务")
+        }
+        if l.contains("steam") {
+            return ("Steam 清理助手", true, "Steam 后台自启清理工具")
+        }
+        if l.contains("docker") || l.contains("orbstack") {
+            return ("容器服务助手 (\(shortLabel(label)))", false, "Docker / OrbStack 网络与 Socket 依赖")
+        }
+        if l.contains("aldente") {
+            return ("AlDente 电池助手", false, "电池充电上限控制（80% 保护依赖）")
+        }
+        if l.contains("clash") {
+            return ("ClashX 代理助手", false, "系统代理配置辅助进程")
+        }
+        return (shortLabel(label), false, label)
+    }
+
+    private func shortLabel(_ label: String) -> String {
+        let parts = label.split(separator: ".")
+        if parts.count >= 2 {
+            return parts.suffix(2).joined(separator: ".")
+        }
+        return label
+    }
+
+    // MARK: - Subprocess Helper
+
+    private func runSubprocess(_ executable: String, arguments: [String], timeout: TimeInterval) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return nil
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8)
+    }
+}

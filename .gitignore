@@ -1,0 +1,18 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+DerivedData/
+
+# Packaged app & distribution installers (distributed via GitHub Releases)
+PulseBar.app/
+dist/
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.log
