@@ -12,9 +12,14 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> 正在获取 ${REPO} 最新正式版信息..."
-RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest")"
-TAG="$(printf '%s' "$RELEASE_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-if [ -z "$TAG" ]; then
+if [ -n "${1:-}" ]; then
+  TAG="$1"
+else
+  # Use github.com redirect instead of api.github.com to avoid 60 req/hr shared-IP 403 rate limits
+  LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  TAG="${LATEST_URL##*/}"
+fi
+if [ -z "$TAG" ] || [ "$TAG" = "releases" ] || [ "$TAG" = "latest" ]; then
   echo "错误：无法获取最新 Release 版本号，请检查网络或访问 https://github.com/${REPO}/releases" >&2
   exit 1
 fi
