@@ -615,17 +615,18 @@ struct SettingsTab: View {
     }
 
     private var liveMenuBarPreviewPill: some View {
+        // Render with representative values so SettingsTab only redraws when menuBarConfig changes (0 CPU churn per tick)
         let img = MenuBarRenderer.render(
             config: vm.menuBarConfig,
-            cpuPercent: vm.cpu.totalPercent,
-            memPercent: vm.memory.pressurePercent,
-            gpuPercent: vm.gpu.deviceUtilization,
-            gpuAvailable: vm.gpu.available,
-            tempC: vm.thermal.socPeakTempC,
-            downBytesPerSec: vm.network.downloadBytesPerSec,
-            hasBattery: vm.thermal.hasBattery,
-            batteryPercent: vm.thermal.batteryPercent,
-            isCharging: vm.thermal.isCharging
+            cpuPercent: 18,
+            memPercent: 34,
+            gpuPercent: 24,
+            gpuAvailable: true,
+            tempC: 52,
+            downBytesPerSec: 1_850_000,
+            hasBattery: true,
+            batteryPercent: 80,
+            isCharging: false
         )
         return Image(nsImage: img)
             .renderingMode(.template)

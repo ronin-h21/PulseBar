@@ -233,13 +233,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         vm.onPopoverClosed()
 
-        // Release SwiftUI hosting view graph & Liquid Glass IOSurface backing stores once close finishes
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
-            if let pop = self.popover, !pop.isShown {
-                pop.contentViewController = nil
-                self.popover = nil
-            }
+        // Keep the single reused NSPopover alive (recreating NSPopover leaks ~40 MB of Liquid Glass IOSurface per cycle on macOS 26/27)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             CATransaction.flush()
             malloc_zone_pressure_relief(nil, 0)
         }
