@@ -123,8 +123,10 @@ curl -fsSL https://raw.githubusercontent.com/ronin-h21/PulseBar/main/scripts/ins
 ### 方式二：Homebrew Cask 安装与一键升级（免弹窗）
 ```bash
 brew tap ronin-h21/tap
-brew install --cask --no-quarantine pulsebar
+brew install --cask pulsebar
 ```
+（若之前手动拖入过 `/Applications/PulseBar.app`，加 `--force` 直接覆盖原应用不会装两份：`brew install --cask --force pulsebar`）
+
 后续升级只需：
 ```bash
 brew upgrade --cask pulsebar
