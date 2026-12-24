@@ -38,7 +38,7 @@ final class AppUpdateController {
     }
 
     nonisolated static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5.0"
     }
 
     var hasUpdateAvailable: Bool {

@@ -36,16 +36,20 @@ final class PulseViewModel {
     var cleanupTargets: [CleanupTarget] = []
     var launchItems: [BackgroundLaunchItem] = []
 
-    // Native System Switches, Battery Charge Limiter, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
+    // Native System Switches, Battery Charge Limiter, Clamshell Sleep, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
     let switches = SwitchController()
     let batteryLimit = BatteryChargeController()
+    let clamshellSleep = ClamshellSleepController()
     let updater = AppUpdateController()
     let healthAlerts = HealthAlertManager()
     let clipboardGuard = ClipboardPrivacyGuard()
 
-    // Feature C: 1-Second Network Quick Check
+    // Feature C: 1-Second Network Quick Check + Quick Copyable LAN / Tailscale IPv4
     var networkHealthReport: NetworkHealthReport? = nil
+    var networkDiagnosticReport: NetworkHealthReport? { networkHealthReport }
     var isCheckingNetwork: Bool = false
+    private(set) var localIPv4: String? = nil
+    private(set) var tailscaleIPv4: String? = nil
 
     // Feature A: App Uninstaller (with reversible Trash move)
     var installedApps: [InstalledAppEntry] = []
@@ -84,6 +88,7 @@ final class PulseViewModel {
             } else if selectedTab == .switches {
                 switches.syncAllStates(includeBluetooth: true)
                 batteryLimit.refreshAuthorizationState()
+                clamshellSleep.syncSystemState()
             }
         }
     }
@@ -345,6 +350,9 @@ final class PulseViewModel {
         self.batteryLimit.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
         }
+        self.clamshellSleep.onToast = { [weak self] msg, icon, isErr in
+            self?.showToast(msg, icon: icon, isError: isErr)
+        }
         self.updater.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
         }
@@ -574,6 +582,8 @@ final class PulseViewModel {
     func onPopoverOpened() {
         isPopoverOpen = true
         batteryLimit.refreshAuthorizationState()
+        clamshellSleep.syncSystemState()
+        refreshQuickIPAddresses()
         if selectedTab == .switches {
             switches.syncAllStates(includeBluetooth: true)
         }
@@ -760,6 +770,12 @@ final class PulseViewModel {
                 self.thermal = merged
             }
             self.batteryLimit.evaluate(thermal: self.thermal)
+            if self.thermal.hasBattery {
+                self.clamshellSleep.updatePowerState(
+                    externalConnected: self.thermal.externalConnected,
+                    batteryPercent: self.thermal.batteryPercent
+                )
+            }
         }
         if let d = snapshot.7 { self.disk = d }
 
@@ -924,7 +940,24 @@ final class PulseViewModel {
         }
     }
 
-    // MARK: - Feature C: 1-Second Network Quick Check
+    // MARK: - Feature C: 1-Second Network Quick Check & Quick IP Addresses
+
+    func refreshQuickIPAddresses() {
+        let ips = NetworkDiagnosticService.detectIPAddresses(primaryInterface: network.primaryInterface)
+        self.localIPv4 = ips.localIPv4
+        self.tailscaleIPv4 = ips.tailscaleIPv4
+    }
+
+    func setPreviewIPAddresses(localIPv4: String?, tailscaleIPv4: String?) {
+        self.localIPv4 = localIPv4
+        self.tailscaleIPv4 = tailscaleIPv4
+    }
+
+    func copyToClipboard(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("已复制\(label)", icon: "doc.on.doc.fill")
+    }
 
     func runNetworkQuickCheck() {
         guard !isCheckingNetwork else { return }
@@ -937,6 +970,8 @@ final class PulseViewModel {
             let report = await diag.runQuickCheck(primaryInterface: iface, proxyActive: proxy)
             if self.popoverSessionID == session {
                 self.networkHealthReport = report
+                self.localIPv4 = report.localIPv4
+                self.tailscaleIPv4 = report.tailscaleIPv4
             }
             self.isCheckingNetwork = false
         }
@@ -1048,10 +1083,8 @@ final class PulseViewModel {
     }
 
     func copyLocalIP() {
-        let ip = network.localIPv4.isEmpty ? "127.0.0.1" : network.localIPv4
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ip, forType: .string)
-        showToast("已复制本机 IP：\(ip)", icon: "doc.on.clipboard")
+        let ip = localIPv4 ?? (network.localIPv4.isEmpty ? "127.0.0.1" : network.localIPv4)
+        copyToClipboard(ip, label: "内网 IP")
     }
 
     func flushDNS() {
@@ -1068,21 +1101,28 @@ final class PulseViewModel {
         }
     }
 
-    func copyDiagnosticsReport() {
+    func diagnosticsReport() -> String {
         let screensDesc = NSScreen.screens.enumerated().map { idx, s in
             "Screen \(idx): frame=\(s.frame) auxRight=\(String(describing: s.auxiliaryTopRightArea))"
         }.joined(separator: "\n")
         let hiderGeo = onBarHiderDiagnosticsRequest?() ?? "n/a"
-        let report = """
+        let lanIP = localIPv4 ?? network.localIPv4
+        let tsIP = tailscaleIPv4 ?? "none"
+        return """
         PulseBar v\(AppUpdateController.currentVersion) Diagnostics
         Hardware: \(hardware.chipName) (\(hardware.coreCount) cores, \(Formatters.bytes(hardware.totalMemoryBytes, decimals: 0)))
         OS: \(hardware.macOSVersion)
         Footprint: \(Formatters.bytes(selfFootprint.memoryBytes)) | CPU \(String(format: "%.1f%%", selfFootprint.cpuPercent))
-        Network: \(network.primaryInterface) IP=\(network.localIPv4) Proxy=\(network.proxySummary)
+        Network: \(network.primaryInterface) IP=\(lanIP) Tailscale=\(tsIP) Proxy=\(network.proxySummary)
         BatteryLimit: backend=\(batteryLimit.backend.rawValue) enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) unsupported=\(batteryLimit.isHardwareUnsupported) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
+        ClamshellSleep: \(clamshellSleep.diagnosticsSummary)
         BarHider: enabled=\(barHiderEnabled) collapsed=\(barHiderIsCollapsed) nativeMenuBarAgent=\(hasSystemNativeBarHider) \(hiderGeo)
         \(screensDesc)
         """
+    }
+
+    func copyDiagnosticsReport() {
+        let report = diagnosticsReport()
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
         showToast("已复制系统诊断报告到剪贴板", icon: "doc.on.clipboard.fill")

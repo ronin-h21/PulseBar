@@ -461,27 +461,7 @@ struct SettingsTab: View {
 
                     Spacer(minLength: 4)
 
-                    Button {
-                        vm.updater.checkForUpdates(silent: false)
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            if case .checking = vm.updater.state {
-                                ProgressView().controlSize(.mini).frame(width: 10, height: 10)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            Text(vm.updater.isBusy ? "检查中" : "检查更新")
-                                .font(.system(size: 10, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(vm.updater.isBusy)
+                    inPlaceUpdateControl
 
                     Button {
                         vm.copyDiagnosticsReport()
@@ -492,17 +472,17 @@ struct SettingsTab: View {
                             Text("诊断")
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
+                        .frame(height: 22)
                         .background(Color.primary.opacity(0.065), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                     .help("复制脱敏系统诊断报告到剪贴板")
                 }
-
-                updateStatusBanner
 
                 settingSwitchRow(
                     title: "启动时自动检查更新",
@@ -527,108 +507,163 @@ struct SettingsTab: View {
         }
     }
 
-    @ViewBuilder
-    private var updateStatusBanner: some View {
-        switch vm.updater.state {
-        case .idle, .checking:
-            EmptyView()
-        case .upToDate(let v):
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.green)
-                Text("当前已是最新版本 v\(v)")
-                    .font(.system(size: 10.2, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Button("更新日志") {
-                    vm.updater.openReleasePage()
+    private var inPlaceUpdateControl: some View {
+        HStack(spacing: 5) {
+            switch vm.updater.state {
+            case .idle:
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        vm.updater.checkForUpdates(silent: false)
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("检查更新")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8.5)
+                    .frame(height: 22)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .medium))
+                .buttonStyle(TactileCardButtonStyle())
+
+            case .checking:
+                HStack(spacing: 4) {
+                    MiniRingSpinner(tint: Color.accentColor)
+                    Text("检查中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 .foregroundStyle(Color.accentColor)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
-            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        case .available(let version, _, _, _):
-            HStack(spacing: 7) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .semibold))
+                .padding(.horizontal, 8.5)
+                .frame(height: 22)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+
+            case .upToDate(let v):
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        vm.updater.checkForUpdates(silent: false)
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("已是最新")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("发现新版本 v\(version)")
-                        .font(.system(size: 10.8, weight: .semibold))
-                        .lineLimit(1)
-                    Text("校验通过，点击即可自动更新")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    .padding(.horizontal, 8.5)
+                    .frame(height: 22)
+                    .background(Color.green.opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                Spacer(minLength: 4)
-                Button("日志") {
-                    vm.updater.openReleasePage()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.07), in: Capsule())
+                .buttonStyle(TactileCardButtonStyle())
+                .help("当前已是最新版本 v\(v)，点击可重新检查")
 
                 Button {
-                    vm.updater.installAvailableUpdate()
-                } label: {
-                    Text("一键更新")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.green, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
-            .background(Color.green.opacity(0.13), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .strokeBorder(Color.green.opacity(0.30), lineWidth: 0.7)
-            )
-        case .installing(let stage):
-            HStack(spacing: 7) {
-                ProgressView().controlSize(.mini).frame(width: 12, height: 12)
-                Text(stage)
-                    .font(.system(size: 10.3, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        case .failed(let message):
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button("手动下载") {
                     vm.updater.openReleasePage()
+                } label: {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.065), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(TactileCardButtonStyle())
+                .help("查看更新日志")
+
+            case .available(let version, _, _, _):
+                Button {
+                    vm.updater.openReleasePage()
+                } label: {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.065), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help("查看 v\(version) 更新日志")
+
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        vm.updater.installAvailableUpdate()
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("更新 v\(version)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(Color.green, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help("下载并校验 SHA-256，自动安装 v\(version) 并重启")
+
+            case .installing(let stage):
+                HStack(spacing: 4) {
+                    MiniRingSpinner(tint: Color.accentColor)
+                    Text(shortInstallStageLabel(stage))
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8.5)
+                .frame(height: 22)
+                .background(Color.accentColor.opacity(0.16), in: Capsule())
+                .help(stage)
+
+            case .failed(let message):
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        vm.updater.checkForUpdates(silent: false)
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("重试")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8.5)
+                    .frame(height: 22)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help(message)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: vm.updater.state)
+    }
+
+    private func shortInstallStageLabel(_ stage: String) -> String {
+        if stage.contains("下载") { return "下载中" }
+        if stage.contains("校验") { return "校验中" }
+        if stage.contains("重启") { return "重启中" }
+        return "安装中"
     }
 
     private var liveMenuBarPreviewPill: some View {
@@ -665,6 +700,23 @@ struct SettingsTab: View {
             Spacer()
             PulseSwitch(isOn: isOn)
         }
+    }
+}
+
+// MARK: - Pure SwiftUI Ring Spinner (Zero AppKit NSViewRepresentable, Crisp in Light/Dark & Previews)
+
+private struct MiniRingSpinner: View {
+    let tint: Color
+    @State private var isSpinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0.14, to: 0.86)
+            .stroke(tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+            .frame(width: 9.5, height: 9.5)
+            .rotationEffect(.degrees(isSpinning ? 360 : 0))
+            .animation(.linear(duration: 0.85).repeatForever(autoreverses: false), value: isSpinning)
+            .onAppear { isSpinning = true }
     }
 }
 

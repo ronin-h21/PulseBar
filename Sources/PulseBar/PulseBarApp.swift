@@ -144,6 +144,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationWillTerminate(_ notification: Notification) {
         closeCard(immediate: true)
+        vm?.clamshellSleep.onAppTerminate()
         vm?.batteryLimit.restoreChargingOnQuit()
     }
 
@@ -370,6 +371,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     private func showContextMenu(relativeTo button: NSStatusBarButton) {
         closeCard(immediate: true)
         vm.switches.syncAllStates(includeBluetooth: false)
+        vm.clamshellSleep.syncSystemState()
         let menu = NSMenu()
 
         let refreshItem = NSMenuItem(title: "立即刷新指标", action: #selector(menuRefresh), keyEquivalent: "r")
@@ -395,6 +397,13 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
         keepAwakeItem.representedObject = SwitchID.keepAwake.rawValue
         keepAwakeItem.state = vm.switches.isOn(.keepAwake) ? .on : .off
         menu.addItem(keepAwakeItem)
+
+        if vm.thermal.hasBattery {
+            let clamshellItem = NSMenuItem(title: "合盖不休眠", action: #selector(menuToggleClamshellSleep), keyEquivalent: "")
+            clamshellItem.target = self
+            clamshellItem.state = vm.clamshellSleep.isEnabled ? .on : .off
+            menu.addItem(clamshellItem)
+        }
 
         let darkItem = NSMenuItem(title: "深色模式", action: #selector(menuToggleSwitch(_:)), keyEquivalent: "")
         darkItem.target = self
@@ -460,6 +469,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     @objc private func menuTriggerPresentation() { vm.switches.triggerScene(.presentation) }
     @objc private func menuTriggerCleanScreen() { vm.switches.triggerScene(.cleanScreen) }
     @objc private func menuToggleClipboardGuard() { vm.clipboardGuard.isEnabled.toggle() }
+    @objc private func menuToggleClamshellSleep() {
+        if vm.clamshellSleep.isEnabled {
+            vm.clamshellSleep.isEnabled = false
+        } else if !vm.clamshellSleep.isAuthorized {
+            vm.clamshellSleep.requestAuthorization(enableAfter: true)
+        } else {
+            vm.clamshellSleep.isEnabled = true
+        }
+    }
     @objc private func menuLockScreen() { vm.switches.lockScreen() }
     @objc private func menuCheckForUpdates() {
         if let btn = statusItem.button {
@@ -503,10 +521,11 @@ private enum PreviewDumper {
             totalInBytes: 0,
             totalOutBytes: 0,
             primaryInterface: "en0",
-            localIPv4: "192.168.1.42",
+            localIPv4: "192.168.1.24",
             proxySummary: "HTTP 127.0.0.1:7890",
             isProxyActive: true
         )
+        vm.setPreviewIPAddresses(localIPv4: "192.168.1.24", tailscaleIPv4: "100.88.12.5")
         vm.listeningPorts = [
             ListeningPortEntry(port: 11434, pid: 50126, processName: "ollama", address: "127.0.0.1", isDevPort: true),
             ListeningPortEntry(port: 3000, pid: 41200, processName: "node", address: "127.0.0.1", isDevPort: true),
@@ -574,6 +593,8 @@ private enum PreviewDumper {
             wifiQualityLabel: "极佳",
             internetLatencyMs: 14,
             proxyActive: true,
+            localIPv4: "192.168.1.24",
+            tailscaleIPv4: "100.88.12.5",
             verdictTitle: "网络通畅",
             verdictDetail: "Wi-Fi 极佳 (-46 dBm) · 延迟 14ms · 代理",
             health: .healthy,
@@ -593,6 +614,16 @@ private enum PreviewDumper {
         let savedClipboardRetention = defaults.object(forKey: "PulseBar.clipboardGuard.retention")
         vm.clipboardGuard.isEnabled = true
         vm.clipboardGuard.retention = .min15
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: true,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: true,
+            isSleepDisabledActive: true,
+            externalSystemSleepDisabled: false,
+            externalConnected: true,
+            batteryPercent: 80
+        )
 
         vm.showProMetrics = false
         vm.appearanceMode = .dark
@@ -750,6 +781,155 @@ private enum PreviewDumper {
             .environment(\.colorScheme, .dark)
             .background(Color(red: 0.12, green: 0.13, blue: 0.16))
         saveView(updateAvailDark, to: "\(dir)/v242_update_available_dark.png")
+        vm.updater.state = .idle
+
+        // v2.5.0 Previews: Overview (normal + flipped network IP copy card) & Switches (Clamshell enabled/disabled/unauth + 65W battery)
+        vm.showProMetrics = false
+        vm.selectedTab = .overview
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: true,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: true,
+            isSleepDisabledActive: true,
+            externalConnected: true,
+            batteryPercent: 80
+        )
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v250_overview_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v250_overview_light.png"
+        )
+
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false, initialShowNetworkDetails: true)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v250_overview_netflip_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false, initialShowNetworkDetails: true)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v250_overview_netflip_light.png"
+        )
+
+        vm.selectedTab = .switches
+        // 1) Enabled + Authorized + Active
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: true,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: true,
+            isSleepDisabledActive: true,
+            externalConnected: true,
+            batteryPercent: 80
+        )
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v250_switches_enabled_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v250_switches_enabled_light.png"
+        )
+
+        // 2) Disabled
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: false,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: true,
+            isSleepDisabledActive: false,
+            externalConnected: true,
+            batteryPercent: 80
+        )
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v250_switches_disabled_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v250_switches_disabled_light.png"
+        )
+
+        // 3) Unauthorized (Enabled pending auth)
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: true,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: false,
+            isSleepDisabledActive: false,
+            externalConnected: true,
+            batteryPercent: 80
+        )
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v250_switches_unauth_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v250_switches_unauth_light.png"
+        )
+
+        // v2.5.0 SettingsTab in-place morphing update button states (zero layout shift check)
+        vm.selectedTab = .settings
+        let sampleV251URL = URL(string: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.5.1")!
+        let updaterStates: [(String, AppUpdateState)] = [
+            ("idle", .idle),
+            ("uptodate", .upToDate(version: "2.5.0")),
+            ("available", .available(version: "2.5.1", releaseURL: sampleV251URL, zipURL: sampleV251URL, sumsURL: sampleV251URL)),
+            ("installing", .installing(stage: "下载中")),
+            ("failed", .failed(message: "检查更新超时，请稍后重试"))
+        ]
+        for (stateName, st) in updaterStates {
+            vm.updater.state = st
+            vm.appearanceMode = .dark
+            saveView(
+                PopoverRootView(vm: vm, useScrollView: false)
+                    .environment(\.colorScheme, .dark)
+                    .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+                to: "\(dir)/v250_settings_\(stateName)_dark.png"
+            )
+            if stateName == "idle" || stateName == "available" {
+                vm.appearanceMode = .light
+                saveView(
+                    PopoverRootView(vm: vm, useScrollView: false)
+                        .environment(\.colorScheme, .light)
+                        .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+                    to: "\(dir)/v250_settings_\(stateName)_light.png"
+                )
+            }
+        }
         vm.updater.state = .idle
 
         // Restore user's real ClipboardPrivacyGuard defaults

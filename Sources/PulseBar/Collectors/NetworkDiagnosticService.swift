@@ -14,6 +14,8 @@ struct NetworkHealthReport: Equatable, Sendable {
     let wifiQualityLabel: String
     let internetLatencyMs: Int?
     let proxyActive: Bool
+    let localIPv4: String?
+    let tailscaleIPv4: String?
     let verdictTitle: String
     let verdictDetail: String
     let health: HealthLevel
@@ -31,6 +33,7 @@ final class NetworkDiagnosticService: Sendable {
 
     func runQuickCheck(primaryInterface: String, proxyActive: Bool) async -> NetworkHealthReport {
         let wifiSnapshot = readWiFiSnapshot(primaryInterface: primaryInterface)
+        let detectedIPs = Self.detectIPAddresses(primaryInterface: primaryInterface)
         let hasActiveLink = wifiSnapshot.isConnected || hasActiveRoutableInterface()
         let effectiveProxyActive = readLiveSystemProxyActive() ?? proxyActive
 
@@ -52,6 +55,8 @@ final class NetworkDiagnosticService: Sendable {
                 wifiQualityLabel: "未连接",
                 internetLatencyMs: nil,
                 proxyActive: effectiveProxyActive,
+                localIPv4: detectedIPs.localIPv4,
+                tailscaleIPv4: detectedIPs.tailscaleIPv4,
                 verdictTitle: "未连接网络",
                 verdictDetail: "当前无可用 Wi-Fi 或有线连接",
                 health: .high,
@@ -79,6 +84,8 @@ final class NetworkDiagnosticService: Sendable {
                 wifiQualityLabel: wifiSnapshot.qualityLabel,
                 internetLatencyMs: nil,
                 proxyActive: effectiveProxyActive,
+                localIPv4: detectedIPs.localIPv4,
+                tailscaleIPv4: detectedIPs.tailscaleIPv4,
                 verdictTitle: "外网不可达",
                 verdictDetail: parts.joined(separator: " · "),
                 health: .high,
@@ -114,11 +121,72 @@ final class NetworkDiagnosticService: Sendable {
             wifiQualityLabel: wifiSnapshot.qualityLabel,
             internetLatencyMs: ms,
             proxyActive: effectiveProxyActive,
+            localIPv4: detectedIPs.localIPv4,
+            tailscaleIPv4: detectedIPs.tailscaleIPv4,
             verdictTitle: verdictTitle,
             verdictDetail: detail,
             health: health,
             checkedAt: now
         )
+    }
+
+    // MARK: - Zero-Subprocess LAN & Tailscale IPv4 Detection (getifaddrs)
+
+    static func detectIPAddresses(primaryInterface: String) -> (localIPv4: String?, tailscaleIPv4: String?) {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return (nil, nil)
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var primaryLocalIPv4: String? = nil
+        var fallbackLocalIPv4: String? = nil
+        var tailscaleIPv4: String? = nil
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            guard isUp && isRunning && !isLoopback,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+
+            let name = String(cString: current.pointee.ifa_name)
+            let sinAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            let hostOrder = UInt32(bigEndian: sinAddr.s_addr)
+            guard hostOrder != 0 else { continue }
+
+            let firstOctet = (hostOrder >> 24) & 0xFF
+            let secondOctet = (hostOrder >> 16) & 0xFF
+            let thirdOctet = (hostOrder >> 8) & 0xFF
+            let fourthOctet = hostOrder & 0xFF
+
+            let isLoopbackAddr = (firstOctet == 127)
+            let isLinkLocal = (firstOctet == 169 && secondOctet == 254)
+            let isCGNAT = (firstOctet == 100) && ((secondOctet & 0xC0) == 64)
+            let ip = "\(firstOctet).\(secondOctet).\(thirdOctet).\(fourthOctet)"
+
+            if tailscaleIPv4 == nil && name.hasPrefix("utun") && isCGNAT {
+                tailscaleIPv4 = ip
+                continue
+            }
+
+            guard !isLoopbackAddr && !isLinkLocal && !isCGNAT else { continue }
+
+            if !primaryInterface.isEmpty && name == primaryInterface && primaryLocalIPv4 == nil {
+                primaryLocalIPv4 = ip
+            } else if fallbackLocalIPv4 == nil && (name.hasPrefix("en") || name.hasPrefix("bridge")) {
+                fallbackLocalIPv4 = ip
+            }
+        }
+
+        return (primaryLocalIPv4 ?? fallbackLocalIPv4, tailscaleIPv4)
     }
 
     // MARK: - Wi-Fi Snapshot (CoreWLAN)

@@ -4,6 +4,7 @@ import AppKit
 struct PopoverRootView: View {
     @Bindable var vm: PulseViewModel
     var useScrollView: Bool = true
+    var initialShowNetworkDetails: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -86,7 +87,7 @@ struct PopoverRootView: View {
     private var tabContent: some View {
         switch vm.selectedTab {
         case .overview:
-            OverviewTab(vm: vm)
+            OverviewTab(vm: vm, initialShowNetworkDetails: initialShowNetworkDetails)
         case .workloads:
             WorkloadsTab(vm: vm)
         case .switches:
@@ -126,6 +127,14 @@ private struct PopoverHeaderBar: View {
                     Text("PulseBar")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                     StatusPill(text: vm.overallHealth.overallLabel, color: vm.overallHealth.color)
+                    if vm.clamshellSleep.isSleepDisabledActive {
+                        StatusPill(
+                            text: "合盖稳跑",
+                            color: Color(red: 0.36, green: 0.42, blue: 0.96),
+                            icon: "laptopcomputer"
+                        )
+                        .help("合盖不休眠生效中")
+                    }
                 }
                 Text("\(vm.hardware.chipName) · 已运行 \(Formatters.uptime(vm.uptime))")
                     .font(.system(size: 10.5))

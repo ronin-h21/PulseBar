@@ -14,9 +14,10 @@ struct SwitchesTab: View {
             // Row 2: Instant Utility Actions Strip
             quickUtilitiesStrip
 
-            // Row 3: Battery Charge Limiter (shown on MacBooks with battery)
+            // Row 3: Battery Charge Limiter & Clamshell Sleep (shown on MacBooks with battery)
             if vm.thermal.hasBattery {
                 batteryLimitCard
+                clamshellSleepCard
             }
 
             // Row 4: Silent Clipboard Privacy Auto-Clear (Zero Content Reading, Zero Disk)
@@ -254,67 +255,96 @@ struct SwitchesTab: View {
                         .buttonStyle(.plain)
                     }
 
-                    if bl.isSystemCalibrating {
-                        StatusPill(text: "系统例行校准充满中", color: .orange, icon: "sparkles")
-                    } else {
-                        Text("系统原生保护 · 退出软件后依然生效")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if bl.isSystemCalibrating {
+                            StatusPill(text: "系统例行校准充满中", color: .orange, icon: "sparkles")
+                        } else {
+                            Text("系统原生保护 · 退出软件后依然生效")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if let powerMeta = batteryPowerHealthSummary {
+                            Spacer(minLength: 4)
+                            Text(powerMeta)
+                                .font(.system(size: 9.8))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                 } else if bl.isHardwareUnsupported {
-                    HStack(spacing: 8) {
-                        Text("当前机型暂不支持限充，可在系统设置中管理")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                        Spacer(minLength: 4)
-                        Button {
-                            bl.openSystemBatterySettings()
-                        } label: {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                Text("打开系统电池")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text("当前机型暂不支持限充，可在系统设置中管理")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.9)
+                            Spacer(minLength: 4)
+                            Button {
+                                bl.openSystemBatterySettings()
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "gearshape.fill")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                    Text("打开系统电池")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(Color.accentColor.opacity(0.18), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        if let powerMeta = batteryPowerHealthSummary {
+                            Text(powerMeta)
+                                .font(.system(size: 9.8))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
                     }
                 } else if !bl.isAuthorized {
-                    HStack(spacing: 8) {
-                        Text("首次开启需授权电池控制权限")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button {
-                            bl.requestAuthorization()
-                        } label: {
-                            HStack(spacing: 4) {
-                                if bl.isBusyAuthorizing {
-                                    ProgressView().controlSize(.mini).frame(width: 11, height: 11)
-                                } else {
-                                    Image(systemName: "key.fill")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text("首次开启需授权电池控制权限")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button {
+                                bl.requestAuthorization()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if bl.isBusyAuthorizing {
+                                        ProgressView().controlSize(.mini).frame(width: 11, height: 11)
+                                    } else {
+                                        Image(systemName: "key.fill")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                    Text("一键授权")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
                                 }
-                                Text("一键授权")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(accent.opacity(0.18), in: Capsule())
+                                .foregroundStyle(accent)
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(accent.opacity(0.18), in: Capsule())
-                            .foregroundStyle(accent)
+                            .buttonStyle(.plain)
+                            .disabled(bl.isBusyAuthorizing)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(bl.isBusyAuthorizing)
+                        if let powerMeta = batteryPowerHealthSummary {
+                            Text(powerMeta)
+                                .font(.system(size: 9.8))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
                     }
                 } else {
                     // Legacy SMC path
@@ -405,6 +435,203 @@ struct SwitchesTab: View {
                             }
                         }
                     }
+
+                    if let powerMeta = batteryPowerHealthSummary {
+                        Text(powerMeta)
+                            .font(.system(size: 9.8))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+
+    private var batteryPowerHealthSummary: String? {
+        let t = vm.thermal
+        let health = t.batteryHealthPercent
+        if t.externalConnected && t.adapterWatts > 0 {
+            if health > 0 {
+                return "\(t.adapterWatts)W 供电 · 健康度 \(Int(health.rounded()))%"
+            }
+            return "\(t.adapterWatts)W 供电"
+        }
+        if health > 0 {
+            return "\(t.externalConnected ? "已接电源" : "使用电池") · 健康度 \(Int(health.rounded()))%"
+        }
+        return nil
+    }
+
+    // MARK: - Clamshell Sleep Prevention Card (合盖不休眠 · 支架模式)
+
+    private var clamshellSleepCard: some View {
+        let cs = vm.clamshellSleep
+        let accent = Color(red: 0.36, green: 0.42, blue: 0.96)
+        let pillColor: Color = {
+            if cs.isSleepDisabledActive { return accent }
+            if cs.isEnabled || cs.externalSystemSleepDisabled { return .orange }
+            return .secondary
+        }()
+        let iconTint: Color = cs.isSleepDisabledActive ? accent : (cs.isEnabled ? .orange : accent)
+
+        return GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Line 1: Icon + title + status pill + switch
+                HStack(spacing: 6) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(cs.isEnabled ? .white : accent)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            cs.isEnabled ? iconTint : accent.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        )
+
+                    Text("合盖不休眠")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+
+                    StatusPill(text: cs.effectiveStatusLabel, color: pillColor)
+
+                    Spacer(minLength: 4)
+
+                    PulseSwitch(
+                        isOn: Binding(
+                            get: { cs.isEnabled },
+                            set: { newVal in
+                                if newVal && !cs.isAuthorized {
+                                    cs.requestAuthorization(enableAfter: true)
+                                } else {
+                                    cs.isEnabled = newVal
+                                }
+                            }
+                        ),
+                        tint: accent
+                    )
+                }
+
+                // Line 2: Context-sensitive single row
+                if !cs.isEnabled {
+                    if cs.externalSystemSleepDisabled {
+                        HStack(spacing: 5) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.orange)
+                            Text("检测到系统已手动关闭休眠")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text("无外接屏合盖稳跑服务，拔电自动恢复休眠防发热")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else if !cs.isAuthorized {
+                    HStack(spacing: 8) {
+                        Text("首次开启需一次系统授权")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            cs.requestAuthorization(enableAfter: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if cs.isBusyAuthorizing {
+                                    ProgressView().controlSize(.mini).frame(width: 11, height: 11)
+                                } else {
+                                    Image(systemName: "key.fill")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                Text("一键授权")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(accent.opacity(0.18), in: Capsule())
+                            .foregroundStyle(accent)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .disabled(cs.isBusyAuthorizing)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        HStack(spacing: 4) {
+                            ForEach([ClamshellMode.acOnly, ClamshellMode.always], id: \.self) { mode in
+                                let selected = (cs.mode == mode)
+                                Button {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                        cs.mode = mode
+                                    }
+                                } label: {
+                                    Text(mode.shortLabel)
+                                        .font(.system(size: 9.8, weight: selected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 8.5)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            Capsule().fill(selected ? accent.opacity(0.20) : Color.primary.opacity(0.06))
+                                        )
+                                        .foregroundStyle(selected ? accent : .secondary)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                cs.keepOnQuit.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: cs.keepOnQuit ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("退出保持")
+                                    .font(.system(size: 9.8, weight: cs.keepOnQuit ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(cs.keepOnQuit ? accent.opacity(0.18) : Color.primary.opacity(0.06))
+                            )
+                            .foregroundStyle(cs.keepOnQuit ? accent : .secondary)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .help("勾选后退出 PulseBar 仍维持合盖不休眠")
+
+                        Button {
+                            cs.revokeAuthorization()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "xmark.shield")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("撤销")
+                                    .font(.system(size: 9.8, weight: .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .foregroundStyle(.secondary)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .help("撤销合盖休眠授权并恢复默认")
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
         }

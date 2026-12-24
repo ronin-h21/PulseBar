@@ -2,8 +2,15 @@ import SwiftUI
 
 struct OverviewTab: View {
     let vm: PulseViewModel
-    @State private var showNetworkDetails = false
+    @State private var showNetworkDetails: Bool
+    @State private var copiedIPKind: String? = nil
+    @State private var copiedResetTask: Task<Void, Never>? = nil
     @Environment(\.colorScheme) private var colorScheme
+
+    init(vm: PulseViewModel, initialShowNetworkDetails: Bool = false) {
+        self.vm = vm
+        self._showNetworkDetails = State(initialValue: initialShowNetworkDetails)
+    }
 
     private let cpuTint = Color(red: 0.31, green: 0.56, blue: 0.97)
     private let gpuTint = Color(red: 0.75, green: 0.35, blue: 0.95)
@@ -693,48 +700,73 @@ struct OverviewTab: View {
     }
 
     private var networkBackCard: some View {
-        GlassCard(padding: 10) {
-            VStack(alignment: .leading, spacing: 8) {
+        let localIP = vm.networkDiagnosticReport?.localIPv4 ?? vm.localIPv4
+        let tailscaleIP = vm.networkDiagnosticReport?.tailscaleIPv4 ?? vm.tailscaleIPv4
+        let hasIPs = (localIP != nil) || (tailscaleIP != nil)
+
+        return GlassCard(padding: 8) {
+            VStack(alignment: .leading, spacing: hasIPs ? 4 : 8) {
                 // Line 1: 1-Second Network Check verdict
-                HStack(spacing: 5.5) {
+                HStack(spacing: 5) {
                     if vm.isCheckingNetwork {
                         ProgressView()
                             .controlSize(.mini)
-                            .frame(width: 11, height: 11)
+                            .frame(width: 10, height: 10)
                         Text("正在体检信号与外网延迟...")
-                            .font(.system(size: 10.4, weight: .medium))
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else if let report = vm.networkHealthReport {
                         Circle()
                             .fill(report.health.color)
-                            .frame(width: 6.5, height: 6.5)
+                            .frame(width: 6, height: 6)
                         Text(report.verdictDetail)
-                            .font(.system(size: 10.4, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.88)
+                            .minimumScaleFactor(0.86)
                             .help("\(report.verdictTitle) · \(report.verdictDetail)")
                     } else {
                         Circle()
                             .fill(Color.secondary.opacity(0.45))
-                            .frame(width: 6.5, height: 6.5)
+                            .frame(width: 6, height: 6)
                         Text("点击重测检查 Wi-Fi 与外网状态")
-                            .font(.system(size: 10.4, weight: .medium))
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(height: 18, alignment: .leading)
+                .frame(height: 15, alignment: .leading)
 
-                // Line 2: Compact pill actions
-                HStack(spacing: 5) {
-                    networkActionPill("IP 复制", tint: nil) {
-                        vm.copyLocalIP()
+                // Line 2: 1-Click Copy LAN IP & Tailscale IP pills
+                if hasIPs {
+                    HStack(spacing: 4) {
+                        if let ip = localIP {
+                            ipCopyPill(
+                                kind: "lan",
+                                prefix: "内网",
+                                ip: ip,
+                                tint: netDownTint,
+                                copyLabel: "内网 IP"
+                            )
+                        }
+                        if let tsIP = tailscaleIP {
+                            ipCopyPill(
+                                kind: "tailscale",
+                                prefix: "Tailscale",
+                                ip: tsIP,
+                                tint: Color(red: 0.44, green: 0.48, blue: 0.96),
+                                copyLabel: "Tailscale IP"
+                            )
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .help(vm.network.localIPv4.isEmpty ? "当前无局域网 IP" : "复制本机 IP: \(vm.network.localIPv4)")
+                    .frame(height: 18, alignment: .leading)
+                }
 
+                // Line 3: Compact pill actions
+                HStack(spacing: 5) {
                     networkActionPill("刷新网络", tint: nil) {
                         vm.flushDNS()
                     }
@@ -752,21 +784,65 @@ struct OverviewTab: View {
                         showNetworkDetails = false
                     }
                 }
-                .frame(height: 24, alignment: .center)
+                .frame(height: 20, alignment: .center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
     }
 
+    private func ipCopyPill(kind: String, prefix: String, ip: String, tint: Color, copyLabel: String) -> some View {
+        let isCopied = (copiedIPKind == kind)
+        let activeColor: Color = isCopied ? .green : tint
+
+        return Button {
+            vm.copyToClipboard(ip, label: copyLabel)
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                copiedIPKind = kind
+            }
+            copiedResetTask?.cancel()
+            copiedResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    if copiedIPKind == kind {
+                        copiedIPKind = nil
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("\(prefix) \(ip)")
+                    .font(.system(size: 8.6, weight: .semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 7.5, weight: .bold))
+            }
+            .foregroundStyle(isCopied ? .green : .primary.opacity(0.86))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule().fill(isCopied ? Color.green.opacity(0.16) : activeColor.opacity(0.12))
+            )
+            .overlay(
+                Capsule().strokeBorder(isCopied ? Color.green.opacity(0.35) : activeColor.opacity(0.22), lineWidth: 0.5)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .help("点击复制\(copyLabel): \(ip)")
+    }
+
     private func networkActionPill(_ title: String, tint: Color?, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 9.3, weight: .semibold))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(tint ?? .secondary)
                 .padding(.horizontal, 7.5)
-                .padding(.vertical, 3.5)
+                .padding(.vertical, 2.5)
                 .background(
                     Capsule().fill(tint != nil ? tint!.opacity(0.15) : Color.primary.opacity(0.065))
                 )
