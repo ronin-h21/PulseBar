@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Apple Liquid Glass Bento Card (High-Contrast Smoked Dark + Luminous Light)
+// MARK: - Apple Glass Bento Card (High-Contrast Smoked Dark + Luminous Light)
 
 struct GlassCard<Content: View>: View {
     var padding: CGFloat = 12
@@ -89,7 +89,7 @@ struct PulseSwitch: View {
     }
 }
 
-// MARK: - Ultra-Light Pure Vector Sparkline (Zero Charts.framework / Metal Overhead!)
+// MARK: - Ultra-Light Pure Canvas Sparkline (Zero Charts.framework / Zero Per-Tick Animation Churn)
 
 struct SparklineChart: View {
     let points: [MetricPoint]
@@ -100,38 +100,37 @@ struct SparklineChart: View {
 
     var body: some View {
         let ceiling = max(maxValue, (points.map(\.value).max() ?? 1) * 1.15, 1)
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
+
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
             let coords = computeCoords(width: w, height: h, ceiling: ceiling)
 
-            ZStack {
-                if coords.count >= 2 {
-                    smoothPath(coords: coords, closedAtBottom: h)
-                        .fill(
-                            LinearGradient(
-                                colors: [tint.opacity(0.32), tint.opacity(0.02)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
+            if coords.count >= 2 {
+                let fillPath = smoothPath(coords: coords, closedAtBottom: h)
+                context.fill(
+                    fillPath,
+                    with: .linearGradient(
+                        Gradient(colors: [tint.opacity(0.32), tint.opacity(0.02)]),
+                        startPoint: .zero,
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
+                )
 
-                    smoothPath(coords: coords, closedAtBottom: nil)
-                        .stroke(
-                            tint,
-                            style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
-                        )
-                } else if let only = coords.first {
-                    Path { p in
-                        p.move(to: CGPoint(x: 0, y: only.y))
-                        p.addLine(to: CGPoint(x: w, y: only.y))
-                    }
-                    .stroke(tint.opacity(0.6), lineWidth: 1.5)
-                }
+                let strokePath = smoothPath(coords: coords, closedAtBottom: nil)
+                context.stroke(
+                    strokePath,
+                    with: .color(tint),
+                    style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
+                )
+            } else if let only = coords.first {
+                var line = Path()
+                line.move(to: CGPoint(x: 0, y: only.y))
+                line.addLine(to: CGPoint(x: w, y: only.y))
+                context.stroke(line, with: .color(tint.opacity(0.6)), lineWidth: 1.5)
             }
         }
         .frame(height: height)
-        .animation(.easeOut(duration: 0.30), value: points.last?.id)
     }
 
     private func computeCoords(width: CGFloat, height: CGFloat, ceiling: Double) -> [CGPoint] {
@@ -179,37 +178,52 @@ struct SparklineChart: View {
     }
 }
 
-// MARK: - Per-Core Live Equalizer
+// MARK: - Per-Core Live Equalizer (Single Zero-Allocation Canvas)
 
 struct PerCoreBars: View {
     let coreUsages: [Double]
     let fallbackCount: Int
     let tint: Color
+    var height: CGFloat = 13
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let values = coreUsages.isEmpty
             ? Array(repeating: 4.0, count: max(4, min(16, fallbackCount)))
             : coreUsages
+        let trackColor: Color = colorScheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.black.opacity(0.065)
 
-        HStack(alignment: .bottom, spacing: 2.5) {
-            ForEach(Array(values.enumerated()), id: \.offset) { _, usage in
-                let clamped = min(100, max(4, usage))
-                GeometryReader { geo in
-                    VStack {
-                        Spacer(minLength: 0)
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(barColor(for: usage))
-                            .frame(height: max(2.5, geo.size.height * (clamped / 100.0)))
-                    }
-                }
-                .background(
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+        Canvas { context, size in
+            let count = values.count
+            guard count > 0, size.width > 0, size.height > 0 else { return }
+
+            let spacing: CGFloat = 2.5
+            let totalSpacing = spacing * CGFloat(max(0, count - 1))
+            let barWidth = max(1.5, (size.width - totalSpacing) / CGFloat(count))
+            let radius: CGFloat = 1.5
+
+            for (idx, usage) in values.enumerated() {
+                let x = CGFloat(idx) * (barWidth + spacing)
+
+                let trackRect = CGRect(x: x, y: 0, width: barWidth, height: size.height)
+                context.fill(
+                    Path(roundedRect: trackRect, cornerRadius: radius, style: .continuous),
+                    with: .color(trackColor)
+                )
+
+                let clamped = min(100.0, max(4.0, usage))
+                let barHeight = max(2.5, size.height * CGFloat(clamped / 100.0))
+                let barRect = CGRect(x: x, y: size.height - barHeight, width: barWidth, height: barHeight)
+                context.fill(
+                    Path(roundedRect: barRect, cornerRadius: radius, style: .continuous),
+                    with: .color(barColor(for: usage))
                 )
             }
         }
-        .frame(height: 15)
-        .animation(.easeOut(duration: 0.3), value: coreUsages)
+        .frame(height: height)
     }
 
     private func barColor(for usage: Double) -> Color {
@@ -219,11 +233,11 @@ struct PerCoreBars: View {
     }
 }
 
-// MARK: - Segmented Progress Bar
+// MARK: - Segmented Progress Bar (Stable Segment IDs, Zero Per-Tick View Teardown)
 
 struct SegmentedBar: View {
     struct Segment: Identifiable {
-        let id = UUID()
+        let id: String
         let fraction: Double
         let color: Color
     }

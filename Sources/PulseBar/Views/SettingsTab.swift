@@ -3,22 +3,23 @@ import SwiftUI
 struct SettingsTab: View {
     @Bindable var vm: PulseViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showBarHiderOptions = false
 
     var body: some View {
         VStack(spacing: 10) {
-            // Card 1: Modular Menu Bar Customization + Real-Time CoreText Retina Preview
+            // Card 1: Modular Menu Bar Customization + Real-Time Preview
             menuBarCustomizerCard
 
-            // Card 2: Native Menu Bar Icon Hider
+            // Card 2: Minimal 2-Line Menu Bar Icon Hider (~58pt)
             menuBarHiderCard
 
-            // Card 3: Zero-TCC Global Hotkeys
+            // Card 3: Global Hotkeys
             globalHotkeysCard
 
-            // Card 4: Appearance, Polling & Power Strategy
+            // Card 4: General Settings (Pro View, Appearance, Polling, Login)
             systemPreferencesCard
 
-            // Card 5: Device Profile + Resource Transparency + Diagnostics
+            // Card 5: Device Profile + Resource Footprint + Diagnostics
             aboutAndDiagnosticsCard
         }
     }
@@ -71,7 +72,7 @@ struct SettingsTab: View {
                         .fill(Color.primary.opacity(0.05))
                 )
 
-                // Free per-metric toggle chips (mix & match any subset!)
+                // Free per-metric toggle chips
                 VStack(alignment: .leading, spacing: 6) {
                     Text("自由勾选显示指标（点击即刻生效）")
                         .font(.system(size: 10))
@@ -87,7 +88,7 @@ struct SettingsTab: View {
                     ) {
                         metricToggleChip(title: "CPU", icon: "cpu", isOn: $vm.showCPUInMenuBar)
                         metricToggleChip(title: "内存", icon: "memorychip", isOn: $vm.showMemInMenuBar)
-                        metricToggleChip(title: "GPU", icon: "square.grid.2x2", isOn: $vm.showGPUInMenuBar)
+                        metricToggleChip(title: "显卡", icon: "square.grid.2x2", isOn: $vm.showGPUInMenuBar)
                         metricToggleChip(title: "温度", icon: "thermometer.medium", isOn: $vm.showTempInMenuBar)
                         metricToggleChip(title: "下载网速", icon: "arrow.down", isOn: $vm.showNetInMenuBar)
                         metricToggleChip(title: "电池电量", icon: "battery.75percent", isOn: $vm.showBatInMenuBar)
@@ -130,112 +131,89 @@ struct SettingsTab: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Card 2: Menu Bar Icon Hider
+    // MARK: - Card 2: Minimal 2-Line Menu Bar Icon Hider (~58pt)
 
     private var menuBarHiderCard: some View {
-        GlassCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 9) {
+        let autoCollapseLabel = vm.barHiderAutoCollapseSec == 0 ? "关" : "\(vm.barHiderAutoCollapseSec)s"
+
+        return GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 6) {
+                // Line 1: Title + optional compact collapse/expand pill + toggle
                 HStack(spacing: 6) {
                     Label("状态栏图标收纳", systemImage: "menubar.arrow.up.rectangle")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if vm.barHiderEnabled {
-                        StatusPill(
-                            text: vm.barHiderIsCollapsed ? "已收起" : "已展开",
-                            color: vm.barHiderIsCollapsed ? Color.accentColor : Color.green
-                        )
-                    } else if vm.hasSystemNativeBarHider {
-                        StatusPill(text: "协同原生 «»", color: .blue)
-                    }
+
                     Spacer(minLength: 4)
-                    PulseSwitch(isOn: $vm.barHiderEnabled)
-                }
 
-                if vm.hasSystemNativeBarHider {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.blue)
-                        Text("macOS 27 原生「<<」仅折叠刘海溢出项；开启后可将「│」左侧图标主动推入收纳")
-                            .font(.system(size: 9.8))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .fill(Color.blue.opacity(0.12))
-                    )
-                }
-
-                if vm.barHiderEnabled {
-                    HStack(spacing: 6) {
-                        Image(systemName: "command")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text("按住 ⌘ 将要隐藏的图标拖到「│」左侧，点「›」一键收起")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .fill(Color.primary.opacity(0.045))
-                    )
-
-                    HStack(spacing: 8) {
+                    if vm.barHiderEnabled {
                         Button {
                             vm.toggleBarHiderCollapsed()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: vm.barHiderIsCollapsed ? "chevron.left.circle.fill" : "chevron.right.circle.fill")
-                                    .font(.system(size: 11))
-                                Text(vm.barHiderIsCollapsed ? "展开隐藏图标" : "立即收起图标")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .foregroundStyle(Color.accentColor)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            vm.resetBarHiderPositions()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                Text("重置分隔线")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .foregroundStyle(.secondary)
-                            .contentShape(Rectangle())
+                            Text(vm.barHiderIsCollapsed ? "展开" : "收起")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
 
-                    HStack {
-                        Text("展开后自动收起")
-                            .font(.system(size: 11.2))
+                    PulseSwitch(isOn: $vm.barHiderEnabled)
+                }
+
+                // Line 2: Compact hint + inline auto-collapse menu & reset when enabled
+                HStack(spacing: 5) {
+                    Text("按住 ⌘ 拖到「│」左侧即可隐藏")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+
+                    if vm.barHiderEnabled {
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                showBarHiderOptions.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 2.5) {
+                                Text("自动收起: \(autoCollapseLabel)")
+                                Image(systemName: showBarHiderOptions ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 7.5, weight: .bold))
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(showBarHiderOptions ? Color.accentColor : .secondary)
                             .lineLimit(1)
-                        Spacer()
-                        HStack(spacing: 4) {
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+
+                        Button("重置") {
+                            vm.resetBarHiderPositions()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Pure SwiftUI expandable options row (hidden by default -> exact 2-line ~58pt layout)
+                if vm.barHiderEnabled && showBarHiderOptions {
+                    Divider().opacity(0.28)
+
+                    HStack(spacing: 6) {
+                        HStack(spacing: 3.5) {
                             ForEach([0, 5, 10, 15], id: \.self) { sec in
-                                let selected = vm.barHiderAutoCollapseSec == sec
+                                let selected = (vm.barHiderAutoCollapseSec == sec)
                                 let label = sec == 0 ? "不自动" : "\(sec)s"
                                 Button {
                                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -243,11 +221,11 @@ struct SettingsTab: View {
                                     }
                                 } label: {
                                     Text(label)
-                                        .font(.system(size: 10.2, weight: selected ? .semibold : .medium))
+                                        .font(.system(size: 9.8, weight: selected ? .semibold : .medium))
                                         .monospacedDigit()
                                         .lineLimit(1)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3.5)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
                                         .background(
                                             Capsule().fill(selected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.06))
                                         )
@@ -256,20 +234,24 @@ struct SettingsTab: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                    }
 
-                    settingSwitchRow(title: "启动时自动收起已隐藏图标", isOn: $vm.barHiderStartCollapsed)
-                } else {
-                    Text("开启后将在菜单栏添加极简「‹ / │」收纳分隔符，零后台开销隐藏多余图标")
-                        .font(.system(size: 10.2))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 5) {
+                            Text("启动收起")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            PulseSwitch(isOn: $vm.barHiderStartCollapsed)
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
         }
     }
 
-    // MARK: - Card 3: Zero-TCC Global Hotkeys
+    // MARK: - Card 3: Global Hotkeys
 
     private var globalHotkeysCard: some View {
         GlassCard(padding: 12) {
@@ -278,7 +260,6 @@ struct SettingsTab: View {
                     Label("全局快捷键", systemImage: "command.square")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    StatusPill(text: "零辅助功能权限", color: .blue)
                     Spacer(minLength: 4)
                     PulseSwitch(isOn: $vm.globalHotkeysEnabled)
                 }
@@ -327,14 +308,16 @@ struct SettingsTab: View {
         }
     }
 
-    // MARK: - Card 4: Appearance, Polling & Power Saving
+    // MARK: - Card 4: General Settings
 
     private var systemPreferencesCard: some View {
         GlassCard(padding: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                Label("外观与省电策略", systemImage: "bolt.batteryblock")
+                Label("通用设置", systemImage: "gearshape.2")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
+
+                settingSwitchRow(title: "专业视图（显示底层技术指标）", isOn: $vm.showProMetrics)
 
                 HStack {
                     Text("外观主题")
@@ -399,9 +382,9 @@ struct SettingsTab: View {
                     )
                 )
 
-                if vm.batteryLimit.isAuthorized {
+                if !vm.batteryLimit.usesNativePowerUI && vm.batteryLimit.isAuthorized {
                     HStack {
-                        Text("电池充电上限已授权（/etc/sudoers.d）")
+                        Text("电池保护权限已开启")
                             .font(.system(size: 10.8))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -421,7 +404,7 @@ struct SettingsTab: View {
         }
     }
 
-    // MARK: - Card 5: Device Profile + Resource Footprint + Diagnostics
+    // MARK: - Card 5: Device Profile + Isolated Resource Footprint + Diagnostics
 
     private var aboutAndDiagnosticsCard: some View {
         GlassCard(padding: 11) {
@@ -434,12 +417,9 @@ struct SettingsTab: View {
                         .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("PulseBar v\(AppUpdateController.currentVersion) · Liquid Glass")
+                        Text("PulseBar v\(AppUpdateController.currentVersion)")
                             .font(.system(size: 11.2, weight: .semibold))
-                        Text(String(format: "自身占用 CPU %.1f%% · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                        SettingsFootprintLine(vm: vm)
                     }
 
                     Spacer(minLength: 4)
@@ -488,7 +468,7 @@ struct SettingsTab: View {
                 updateStatusBanner
 
                 settingSwitchRow(
-                    title: "启动时自动检查更新（仅访问 GitHub Release）",
+                    title: "启动时自动检查更新",
                     isOn: Binding(
                         get: { vm.updater.autoCheckOnLaunch },
                         set: { vm.updater.autoCheckOnLaunch = $0 }
@@ -525,7 +505,7 @@ struct SettingsTab: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Button("Release 页") {
+                Button("更新日志") {
                     vm.updater.openReleasePage()
                 }
                 .buttonStyle(.plain)
@@ -544,7 +524,7 @@ struct SettingsTab: View {
                     Text("发现新版本 v\(version)")
                         .font(.system(size: 10.8, weight: .semibold))
                         .lineLimit(1)
-                    Text("SHA-256 校验 · 免弹窗原地更新")
+                    Text("校验通过，点击即可自动更新")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -647,6 +627,26 @@ struct SettingsTab: View {
                 .lineLimit(1)
             Spacer()
             PulseSwitch(isOn: isOn)
+        }
+    }
+}
+
+// MARK: - Isolated Footprint Subview (prevents SettingsTab.body & liveMenuBarPreviewPill from redrawing every tick)
+
+private struct SettingsFootprintLine: View {
+    let vm: PulseViewModel
+
+    var body: some View {
+        if vm.showProMetrics {
+            Text(String(format: "自身占用 CPU %.1f%% · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        } else {
+            Text("轻量运行 · \(Formatters.bytes(vm.selfFootprint.memoryBytes))")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
         }
     }
 }

@@ -216,10 +216,28 @@ enum MenuBarRenderer {
         return "\(clamped)%"
     }
 
+    private static let symbolCacheLock = NSLock()
+    private static var symbolCache: [String: NSImage] = [:]
+
     private static func loadSymbol(name: String, pointSize: CGFloat, weight: NSFont.Weight = .medium) -> NSImage? {
+        let key = "\(name)_\(pointSize)_\(weight.rawValue)"
+        symbolCacheLock.lock()
+        if let cached = symbolCache[key] {
+            symbolCacheLock.unlock()
+            return cached
+        }
+        symbolCacheLock.unlock()
+
         let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+
+        symbolCacheLock.lock()
+        symbolCache[key] = image
+        symbolCacheLock.unlock()
+        return image
     }
 
     private static func makeCTLine(_ text: String, font: NSFont, alpha: CGFloat) -> CTLine {

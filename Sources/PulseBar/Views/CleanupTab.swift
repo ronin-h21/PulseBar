@@ -8,7 +8,7 @@ struct CleanupTab: View {
             // Hero Reclaim Summary Card
             reclaimHeroCard
 
-            // Quick Memory Reclaim (Ollama Models)
+            // Quick Memory Reclaim (AI Models)
             if !vm.ollamaModels.isEmpty {
                 ollamaQuickReclaimCard
             }
@@ -16,7 +16,7 @@ struct CleanupTab: View {
             // Disk & Cache Safe Cleanup List
             diskCleanupCard
 
-            // Background & Startup Items Audit (3-way filter + instant counts + batch sudo copy)
+            // Startup & Background Items Audit (Direct Native Toggle + Batch Disable)
             launchItemsAuditCard
         }
     }
@@ -27,14 +27,13 @@ struct CleanupTab: View {
         GlassCard(padding: 12) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("可直观释放空间")
+                    Text("可清理空间")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(Formatters.diskBytes(vm.totalReclaimableDiskBytes))
                             .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .contentTransition(.numericText())
                             .monospacedDigit()
                         Text("磁盘缓存")
                             .font(.system(size: 11, weight: .medium))
@@ -42,17 +41,17 @@ struct CleanupTab: View {
                     }
 
                     if vm.totalOllamaVRAMBytes > 0 {
-                        Text("+ \(Formatters.bytes(vm.totalOllamaVRAMBytes)) Ollama 常驻显存可随时卸载")
+                        Text("+ \(Formatters.bytes(vm.totalOllamaVRAMBytes)) AI 模型内存可随时释放")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.purple)
                             .lineLimit(1)
                     } else if vm.redundantLaunchItemCount > 0 {
-                        Text("发现 \(vm.redundantLaunchItemCount) 个活跃的冗余后台自启项可精简")
+                        Text("发现 \(vm.redundantLaunchItemCount) 个冗余后台自启项可停用")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.orange)
                             .lineLimit(1)
                     } else {
-                        Text("缓存与后台自启项已处于最佳状态")
+                        Text("缓存与后台自启项已很干净")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.green)
                             .lineLimit(1)
@@ -102,13 +101,13 @@ struct CleanupTab: View {
         }
     }
 
-    // MARK: - Ollama Quick Memory Free-Up
+    // MARK: - AI Models Quick Memory Free-Up
 
     private var ollamaQuickReclaimCard: some View {
         GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Label("一键释放统一内存", systemImage: "memorychip.fill")
+                    Label("释放 AI 模型内存", systemImage: "memorychip.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.purple)
                     Spacer()
@@ -120,10 +119,10 @@ struct CleanupTab: View {
                 ForEach(vm.ollamaModels) { model in
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Ollama · \(model.name)")
+                            Text(model.name)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .lineLimit(1)
-                            Text("当前常驻占用 \(Formatters.bytes(model.vramBytes))")
+                            Text("当前占内存 \(Formatters.bytes(model.vramBytes))")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
@@ -151,16 +150,26 @@ struct CleanupTab: View {
     // MARK: - Disk & Cache Cleanup Items
 
     private var diskCleanupCard: some View {
-        GlassCard(padding: 11) {
+        let visibleTargets = vm.cleanupTargets.filter { target in
+            if !vm.showProMetrics && (target.category == .devCache || target.title.contains("开发工具缓存")) && target.sizeBytes == 0 {
+                return false
+            }
+            return true
+        }
+
+        return GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("安全清理项（不删配置与个人数据）", systemImage: "folder.badge.minus")
+                    Label("安全清理项", systemImage: "folder.badge.minus")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Text("不删个人文件与设置")
+                        .font(.system(size: 9.8))
+                        .foregroundStyle(.tertiary)
                 }
 
-                if vm.isScanningCleanup && vm.cleanupTargets.isEmpty {
+                if vm.isScanningCleanup && visibleTargets.isEmpty {
                     HStack {
                         Spacer()
                         ProgressView().controlSize(.small)
@@ -171,7 +180,7 @@ struct CleanupTab: View {
                     }
                     .padding(.vertical, 10)
                 } else {
-                    ForEach(vm.cleanupTargets) { target in
+                    ForEach(visibleTargets) { target in
                         HStack(spacing: 9) {
                             Image(systemName: target.icon)
                                 .font(.system(size: 13))
@@ -249,40 +258,57 @@ struct CleanupTab: View {
         return .secondary
     }
 
-    // MARK: - Background LaunchItems Audit (3-Way Filter + Batch Sudo Copy)
+    // MARK: - Startup & Background Items Audit (Direct Native Toggle + Batch Disable)
 
     private var launchItemsAuditCard: some View {
         let displayed = vm.filteredLaunchItems
-        let sysRedundantCount = vm.actionableRedundantLaunchItems.filter { $0.scope != .userAgent }.count
+        let hasRedundant = vm.redundantLaunchItemCount > 0
 
         return GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
-                    Label("后台与自启项排查", systemImage: "bolt.shield")
+                    Label("开机与后台自启", systemImage: "bolt.shield")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
 
-                    if sysRedundantCount > 0 {
+                    Button {
+                        vm.openSystemLoginItemsSettings()
+                    } label: {
+                        Text("系统登录项")
+                            .font(.system(size: 9.8, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开系统设置中的登录项与扩展")
+
+                    if hasRedundant {
                         Button {
-                            vm.copyAllRedundantSudoCommands()
+                            vm.disableAllRedundantLaunchItems()
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: vm.batchCopiedAllSudo ? "checkmark" : "terminal")
-                                Text(vm.batchCopiedAllSudo ? "已复制命令" : "一键复制清理命令")
+                            HStack(spacing: 3.5) {
+                                if vm.isBatchDisablingLaunchItems {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 10, height: 10)
+                                    Text("停用中")
+                                } else {
+                                    Image(systemName: "bolt.slash.fill")
+                                        .font(.system(size: 9))
+                                    Text("一键停用冗余项")
+                                }
                             }
                             .font(.system(size: 9.5, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
-                            .background(
-                                (vm.batchCopiedAllSudo ? Color.green : Color.orange).opacity(0.16),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(vm.batchCopiedAllSudo ? .green : .orange)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
                         }
                         .buttonStyle(.plain)
+                        .disabled(vm.isBatchDisablingLaunchItems || vm.busyLaunchItemID != nil)
                     }
                 }
 
@@ -302,7 +328,7 @@ struct CleanupTab: View {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.seal.fill")
                             .foregroundStyle(.green)
-                        Text(vm.launchItemFilter == .redundant ? "太棒了，没有待精简的活跃冗余项！" : "当前筛选下暂无项目")
+                        Text(vm.launchItemFilter == .redundant ? "没有待精简的冗余自启项" : "当前筛选下暂无项目")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -354,7 +380,11 @@ struct CleanupTab: View {
     }
 
     private func launchItemRow(_ item: BackgroundLaunchItem) -> some View {
-        let isCopied = vm.copiedLaunchItemID == item.id
+        let isBusy = vm.busyLaunchItemID == item.id
+        let isSystemScope = (item.scope != .userAgent)
+        let isDisabled = (item.status == .disabled)
+        let scopeText = vm.showProMetrics ? item.scope.proLabel : item.scope.rawValue
+
         return HStack(spacing: 8) {
             Circle()
                 .fill(statusColor(item.status))
@@ -364,9 +394,9 @@ struct CleanupTab: View {
                 HStack(spacing: 4) {
                     Text(item.displayName)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(item.status == .disabled ? .secondary : .primary)
+                        .foregroundStyle(isDisabled ? .secondary : .primary)
                         .lineLimit(1)
-                    if item.isLikelyRedundant && item.status != .disabled {
+                    if item.isLikelyRedundant && !isDisabled {
                         Text("待精简")
                             .font(.system(size: 8.5, weight: .semibold))
                             .fixedSize(horizontal: true, vertical: false)
@@ -376,7 +406,7 @@ struct CleanupTab: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                Text("\(item.scope.rawValue) · \(item.status.rawValue) · \(item.note)")
+                Text("\(scopeText) · \(item.status.rawValue) · \(item.note)")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -394,28 +424,29 @@ struct CleanupTab: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("在访达中定位 plist")
+            .help("在访达中显示")
 
-            if item.scope == .userAgent || item.status != .disabled {
-                Button {
-                    vm.toggleLaunchItem(item)
-                } label: {
-                    Text(isCopied ? "已复制 ✓" : actionButtonTitle(for: item))
+            Button {
+                vm.toggleLaunchItem(item)
+            } label: {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 38)
+                } else {
+                    Text(isDisabled ? "开启" : "关闭")
                         .font(.system(size: 10, weight: .semibold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
-                        .background((isCopied ? Color.green : actionButtonColor(for: item)).opacity(0.16), in: Capsule())
-                        .foregroundStyle(isCopied ? .green : actionButtonColor(for: item))
+                        .background((isDisabled ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                        .foregroundStyle(isDisabled ? .green : .orange)
                 }
-                .buttonStyle(.plain)
-            } else {
-                Text("已禁用")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 6)
             }
+            .buttonStyle(.plain)
+            .disabled(vm.busyLaunchItemID != nil || vm.isBatchDisablingLaunchItems)
+            .help(isSystemScope ? "需要管理员密码或触控 ID 确认" : (isDisabled ? "重新开启此自启项" : "关闭此自启项"))
         }
         .padding(.vertical, 2)
     }
@@ -426,20 +457,5 @@ struct CleanupTab: View {
         case .idle: return .blue.opacity(0.7)
         case .disabled: return .secondary.opacity(0.35)
         }
-    }
-
-    private func actionButtonTitle(for item: BackgroundLaunchItem) -> String {
-        if item.scope == .userAgent {
-            return item.status == .disabled ? "启用" : "禁用"
-        } else {
-            return "复制禁用"
-        }
-    }
-
-    private func actionButtonColor(for item: BackgroundLaunchItem) -> Color {
-        if item.scope == .userAgent {
-            return item.status == .disabled ? .green : .orange
-        }
-        return .secondary
     }
 }

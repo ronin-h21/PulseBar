@@ -9,6 +9,7 @@ final class SystemMetricsCollector {
     private var previousNetTimestamp: Date?
     private var previousSelfCPUSeconds: Double = 0
     private var previousSelfTimestamp: Date?
+    private var lastCPUPercent: Double = 0
 
     func readHardwareProfile() -> HardwareProfile {
         var profile = HardwareProfile()
@@ -303,14 +304,19 @@ final class SystemMetricsCollector {
             let now = Date()
             if let prevTime = previousSelfTimestamp {
                 let dt = now.timeIntervalSince(prevTime)
-                if dt > 0.1 {
+                if dt >= 1.5 {
                     let delta = max(0, totalSec - previousSelfCPUSeconds)
-                    footprint.cpuPercent = min(100, (delta / dt) * 100.0)
+                    lastCPUPercent = min(100, (delta / dt) * 100.0)
+                    previousSelfCPUSeconds = totalSec
+                    previousSelfTimestamp = now
                 }
+            } else {
+                previousSelfCPUSeconds = totalSec
+                previousSelfTimestamp = now
+                lastCPUPercent = 0
             }
-            previousSelfCPUSeconds = totalSec
-            previousSelfTimestamp = now
         }
+        footprint.cpuPercent = lastCPUPercent
 
         return footprint
     }

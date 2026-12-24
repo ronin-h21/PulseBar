@@ -7,43 +7,43 @@ struct WorkloadsTab: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Ollama Local AI Spotlight
-            if !vm.ollamaModels.isEmpty || vm.isOllamaReachable {
+            // AI Models (auto-hidden when unreachable & empty in Standard mode)
+            if vm.isOllamaReachable || !vm.ollamaModels.isEmpty {
                 ollamaCard
             }
 
-            // Docker Containers Card
+            // Docker Containers (auto-hidden when empty)
             if !vm.dockerContainers.isEmpty {
                 dockerCard
             }
 
-            // Local Dev & Service Listening Ports Card
-            if !vm.listeningPorts.isEmpty {
+            // Local Ports (Pro view only — avoids cluttering everyday users)
+            if vm.showProMetrics && !vm.listeningPorts.isEmpty {
                 portsCard
             }
 
-            // Top Processes Card
+            // Top Resource-Consuming Apps
             processesCard
         }
     }
 
-    // MARK: - Ollama Models Spotlight
+    // MARK: - AI Models Card
 
     private var ollamaCard: some View {
         GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("Ollama 本地模型", systemImage: "brain")
+                    Label("AI 大模型", systemImage: "brain")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.purple)
                     Spacer()
                     if !vm.ollamaModels.isEmpty {
-                        Text("共占 \(Formatters.bytes(vm.totalOllamaVRAMBytes)) 统一内存")
+                        Text("已占 \(Formatters.bytes(vm.totalOllamaVRAMBytes)) 内存")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     } else {
-                        StatusPill(text: "服务运行中 · 显存空闲", color: .green)
+                        StatusPill(text: "待命中 · 未占内存", color: .green)
                     }
                 }
 
@@ -53,13 +53,19 @@ struct WorkloadsTab: View {
                             Text(model.name)
                                 .font(.system(size: 12, weight: .semibold))
                                 .lineLimit(1)
-                            HStack(spacing: 6) {
-                                if !model.parameterSize.isEmpty { Text(model.parameterSize) }
-                                if !model.quantization.isEmpty { Text(model.quantization) }
-                                if model.contextLength > 0 { Text("\(model.contextLength / 1024)K ctx") }
+                            if vm.showProMetrics {
+                                HStack(spacing: 6) {
+                                    if !model.parameterSize.isEmpty { Text(model.parameterSize) }
+                                    if !model.quantization.isEmpty { Text(model.quantization) }
+                                    if model.contextLength > 0 { Text("\(model.contextLength / 1024)K ctx") }
+                                }
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            } else if !model.parameterSize.isEmpty {
+                                Text("参数规模 \(model.parameterSize)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
                             }
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
                         }
 
                         Spacer()
@@ -98,14 +104,14 @@ struct WorkloadsTab: View {
         }
     }
 
-    // MARK: - Docker Containers Card
+    // MARK: - Containers Card
 
     private var dockerCard: some View {
         let runningCount = vm.dockerContainers.filter(\.isRunning).count
         return GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Label("Docker 容器", systemImage: "shippingbox")
+                    Label("容器服务", systemImage: "shippingbox")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.blue)
                     Spacer()
@@ -179,13 +185,13 @@ struct WorkloadsTab: View {
         }
     }
 
-    // MARK: - Local Listening Ports Card (On-Demand Dev Port Monitor)
+    // MARK: - Local Listening Ports Card (Pro View)
 
     private var portsCard: some View {
         GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Label("本地监听端口", systemImage: "point.3.connected.trianglepath.dotted")
+                    Label("本地端口", systemImage: "point.3.connected.trianglepath.dotted")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color(red: 0.16, green: 0.74, blue: 0.62))
                     Spacer()
@@ -253,17 +259,21 @@ struct WorkloadsTab: View {
         }
     }
 
-    // MARK: - Top Processes List (Hover-Frozen Ordering + Safe Force Quit)
+    // MARK: - Top Apps List (Hover-Frozen Ordering + Loading / Empty State + Safe Close)
 
     private var processesCard: some View {
         GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("高耗资源进程", systemImage: "list.bullet.rectangle.portrait")
+                    Label("高耗能应用", systemImage: "list.bullet.rectangle.portrait")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
-                    if vm.frozenProcessOrder != nil {
+                    if vm.isLoadingWorkloads && !vm.sortedProcesses.isEmpty {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                    } else if vm.frozenProcessOrder != nil {
                         Text("已锁定排序")
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.tertiary)
@@ -298,16 +308,50 @@ struct WorkloadsTab: View {
                     .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
 
-                VStack(spacing: 2) {
-                    ForEach(vm.sortedProcesses) { proc in
-                        processRow(proc)
+                if vm.isLoadingWorkloads && vm.sortedProcesses.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在获取高耗能应用...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
-                }
-                .onHover { hovering in
-                    vm.setProcessListHovered(hovering)
-                    if !hovering {
-                        hoveredPID = nil
-                        confirmForcePID = nil
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+                } else if vm.sortedProcesses.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("暂未获取到应用占用数据")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await vm.refreshWorkloads() }
+                        } label: {
+                            Text("重新读取")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+                } else {
+                    VStack(spacing: 2) {
+                        ForEach(vm.sortedProcesses) { proc in
+                            processRow(proc)
+                        }
+                    }
+                    .onHover { hovering in
+                        vm.setProcessListHovered(hovering)
+                        if !hovering {
+                            hoveredPID = nil
+                            confirmForcePID = nil
+                        }
                     }
                 }
             }
@@ -317,6 +361,7 @@ struct WorkloadsTab: View {
     private func processRow(_ proc: ProcessEntry) -> some View {
         let isHovered = hoveredPID == proc.id
         let isConfirmingForce = confirmForcePID == proc.id
+        let isHeavyMemory = proc.rssBytes >= 2 * 1024 * 1024 * 1024
 
         return HStack(spacing: 8) {
             Image(nsImage: vm.icon(for: proc))
@@ -335,10 +380,16 @@ struct WorkloadsTab: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                Text("PID \(proc.id)")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
+                if vm.showProMetrics {
+                    Text("PID \(proc.id)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                } else if isHeavyMemory {
+                    Text("占内存较多")
+                        .font(.system(size: 9.2))
+                        .foregroundStyle(.orange.opacity(0.9))
+                }
             }
 
             Spacer(minLength: 4)
@@ -372,7 +423,7 @@ struct WorkloadsTab: View {
                         Button {
                             vm.quitProcess(proc, force: false)
                         } label: {
-                            Text("退出")
+                            Text("安全关闭")
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1)
                                 .padding(.horizontal, 8)

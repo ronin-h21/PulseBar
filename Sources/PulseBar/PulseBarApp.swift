@@ -342,9 +342,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
     @objc private func menuQuit() { NSApp.terminate(nil) }
     @objc private func menuSelectStyle(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String,
-           let style = MenuBarDisplayStyle(rawValue: raw) {
-            vm.menuBarStyle = style
+        if let raw = sender.representedObject as? String {
+            vm.menuBarStyle = MenuBarDisplayStyle.fromStored(raw)
         }
     }
 }
@@ -358,6 +357,9 @@ private enum PreviewDumper {
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
 
         let vm = PulseViewModel()
+        vm.isPopoverOpen = true
+        vm.showProMetrics = false
+        vm.cachedCleanableBytes = 4_178_000_000
         vm.hardware = HardwareProfile(chipName: "Apple M2 Max", coreCount: 12, totalMemoryBytes: 96 * 1024 * 1024 * 1024, macOSVersion: "macOS 26.7.5")
         vm.uptime = 253_800.0
         vm.cpu = CPUMetrics(totalPercent: 18.4, userPercent: 11.2, systemPercent: 7.2, idlePercent: 81.6, perCoreUsage: [24, 18, 35, 12, 8, 42, 16, 20, 6, 14, 10, 28], loadAverage1m: 2.38, loadAverage5m: 3.12, loadAverage15m: 3.45)
@@ -435,6 +437,9 @@ private enum PreviewDumper {
             BluetoothAudioDevice(id: "dd:ee:ff", name: "WH-1000XM5", isConnected: false, isAudio: true)
         ]
 
+        // Standard mode (showProMetrics = false) across all 5 tabs in dark mode
+        vm.showProMetrics = false
+        vm.appearanceMode = .dark
         for tab in DashboardTab.allCases {
             vm.selectedTab = tab
             let darkView = PopoverRootView(vm: vm, useScrollView: false)
@@ -445,9 +450,9 @@ private enum PreviewDumper {
 
         // Menu Bar styles preview (CoreText optical baseline alignment verification)
         let previewRows: [(String, MenuBarRenderer.Config, Double, Double, Double, Double, Double)] = [
-            ("经典图标", .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: false, showTemp: true, showNet: true, showBattery: false), 18, 29, 24, 53, 1_850_000),
-            ("全能单行", .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: true, showTemp: true, showNet: true, showBattery: true), 15, 69, 42, 53, 1_850_000),
-            ("极简图标", .init(minimalMode: true, showCPU: true, showMemory: true, showGPU: false, showTemp: false, showNet: true, showBattery: false), 18, 29, 24, 53, 1_850_000),
+            (MenuBarDisplayStyle.balanced.rawValue, .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: false, showTemp: true, showNet: true, showBattery: false), 18, 29, 24, 53, 1_850_000),
+            (MenuBarDisplayStyle.pro.rawValue, .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: true, showTemp: true, showNet: true, showBattery: true), 15, 69, 42, 53, 1_850_000),
+            (MenuBarDisplayStyle.minimal.rawValue, .init(minimalMode: true, showCPU: true, showMemory: true, showGPU: false, showTemp: false, showNet: true, showBattery: false), 18, 29, 24, 53, 1_850_000),
             ("闲置网速", .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: false, showTemp: false, showNet: true, showBattery: false), 12, 31, 8, 46, 0),
             ("极值压力", .init(minimalMode: false, showCPU: true, showMemory: true, showGPU: true, showTemp: true, showNet: true, showBattery: false), 100, 98, 100, 102, 999_000)
         ]
@@ -483,8 +488,59 @@ private enum PreviewDumper {
         .background(Color(red: 0.11, green: 0.12, blue: 0.15))
         saveView(menuBarPreview, to: "\(dir)/v7_menubar_optical.png")
 
-        // Verify Light + Dark Mode on Overview + Settings
+        // Standard vs Pro Mode previews for Overview & Settings (Dark + Light)
+        for (modeName, isPro) in [("std", false), ("pro", true)] {
+            vm.showProMetrics = isPro
+
+            vm.selectedTab = .overview
+            vm.appearanceMode = .dark
+            let ovDark = PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16))
+            saveView(ovDark, to: "\(dir)/v23_\(modeName)_dark_overview.png")
+
+            vm.appearanceMode = .light
+            let ovLight = PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96))
+            saveView(ovLight, to: "\(dir)/v23_\(modeName)_light_overview.png")
+
+            vm.selectedTab = .settings
+            vm.appearanceMode = .dark
+            let setDark = PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16))
+            saveView(setDark, to: "\(dir)/v23_\(modeName)_dark_settings.png")
+
+            vm.appearanceMode = .light
+            let setLight = PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96))
+            saveView(setLight, to: "\(dir)/v23_\(modeName)_light_settings.png")
+        }
+
+        // Quick Optimize result overlay preview (Dark)
+        vm.showProMetrics = false
         vm.selectedTab = .overview
+        vm.appearanceMode = .dark
+        vm.quickOptimizeResult = QuickOptimizeResult(
+            freedBytes: 3_240_000_000,
+            dnsFlushed: true,
+            heavyApps: [
+                ProcessEntry(id: 88342, name: "UTM", path: "/Applications/UTM.app", cpuPercent: 14.6, rssBytes: 6_215_568_000, isProtected: false),
+                ProcessEntry(id: 3998, name: "Docker", path: "/Applications/Docker.app", cpuPercent: 3.9, rssBytes: 4_768_768_000, isProtected: false)
+            ],
+            ollamaModels: vm.ollamaModels
+        )
+        let quickOptView = PopoverRootView(vm: vm, useScrollView: false)
+            .environment(\.colorScheme, .dark)
+            .background(Color(red: 0.12, green: 0.13, blue: 0.16))
+        saveView(quickOptView, to: "\(dir)/v23_quick_optimize_overlay.png")
+        vm.quickOptimizeResult = nil
+
+        // Legacy named Light + Dark Mode QA snapshots
+        vm.selectedTab = .overview
+        vm.appearanceMode = .light
         let lightOverview = PopoverRootView(vm: vm, useScrollView: false)
             .environment(\.colorScheme, .light)
             .background(Color(red: 0.93, green: 0.94, blue: 0.96))
@@ -510,6 +566,7 @@ private enum PreviewDumper {
             .background(Color.white)
         saveView(darkSwitches, to: "\(dir)/v4_dark_开关.png")
 
+        vm.appearanceMode = .light
         let lightSwitches = PopoverRootView(vm: vm, useScrollView: false)
             .environment(\.colorScheme, .light)
             .background(Color(red: 0.93, green: 0.94, blue: 0.96))

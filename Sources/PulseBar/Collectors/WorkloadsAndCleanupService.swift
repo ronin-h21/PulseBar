@@ -557,6 +557,139 @@ final class WorkloadsAndCleanupService {
         return "sudo launchctl bootout \(domain) '\(item.plistPath)' 2>/dev/null; sudo launchctl disable \(domain)/\(item.label)"
     }
 
+    /// Native macOS Touch ID / Administrator elevation for toggling a single system-level launch item
+    func setSystemLaunchItemEnabled(_ item: BackgroundLaunchItem, enable: Bool) -> (ok: Bool, message: String) {
+        guard item.scope == .globalAgent || item.scope == .globalDaemon else {
+            return (false, "仅支持系统级启动项")
+        }
+        guard isValidSystemLaunchItem(item) else {
+            return (false, "启动项路径校验未通过，已拒绝操作")
+        }
+
+        let cmd = systemLaunchctlCommand(for: item, enable: enable)
+        let res = runAdminShellScript(cmd)
+        if res.ok {
+            return (true, enable ? "已开启 \(item.displayName)" : "已关闭 \(item.displayName)")
+        }
+        return (false, res.message)
+    }
+
+    /// Native macOS Touch ID / Administrator elevation for batch-disabling multiple system-level launch items in ONE prompt
+    func disableSystemLaunchItemsBatch(_ items: [BackgroundLaunchItem]) -> (ok: Bool, count: Int, message: String) {
+        let validItems = items.filter {
+            ($0.scope == .globalAgent || $0.scope == .globalDaemon) && isValidSystemLaunchItem($0)
+        }
+        guard !validItems.isEmpty else {
+            return (false, 0, "没有可停用的系统级后台项")
+        }
+
+        let combinedCmd = validItems
+            .map { systemLaunchctlCommand(for: $0, enable: false) }
+            .joined(separator: "; ")
+
+        let res = runAdminShellScript(combinedCmd)
+        if res.ok {
+            return (true, validItems.count, "已停用 \(validItems.count) 个系统级后台项")
+        }
+        return (false, 0, res.message)
+    }
+
+    private func isValidSystemLaunchItem(_ item: BackgroundLaunchItem) -> Bool {
+        let path = item.plistPath
+        // Never touch Apple system launch items
+        guard !path.hasPrefix("/System/Library/") else { return false }
+        guard path.hasPrefix("/Library/LaunchAgents/") || path.hasPrefix("/Library/LaunchDaemons/") else {
+            return false
+        }
+        guard path.hasSuffix(".plist") else { return false }
+        guard !path.contains("..") else { return false }
+
+        let forbiddenChars = CharacterSet(charactersIn: "'\"`$\\\n\r;&|")
+        guard path.rangeOfCharacter(from: forbiddenChars) == nil else { return false }
+
+        // Ensure canonical path matches and exists on disk
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard standardized == path, FileManager.default.fileExists(atPath: path) else { return false }
+
+        // Strictly validate launchd label before interpolating into shell command
+        guard !item.label.isEmpty,
+              !item.label.hasPrefix("com.apple."),
+              !item.label.contains(".."),
+              item.label.rangeOfCharacter(from: forbiddenChars) == nil else {
+            return false
+        }
+        let allowedLabelChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-@+")
+        guard item.label.unicodeScalars.allSatisfy({ allowedLabelChars.contains($0) }) else {
+            return false
+        }
+
+        return true
+    }
+
+    private func systemLaunchctlCommand(for item: BackgroundLaunchItem, enable: Bool) -> String {
+        let domain = (item.scope == .globalDaemon) ? "system" : "gui/\(getuid())"
+        if enable {
+            return "/bin/launchctl enable \(domain)/\(item.label) && (/bin/launchctl bootstrap \(domain) '\(item.plistPath)' 2>/dev/null || true)"
+        } else {
+            return "(/bin/launchctl bootout \(domain) '\(item.plistPath)' 2>/dev/null || true); /bin/launchctl disable \(domain)/\(item.label)"
+        }
+    }
+
+    private func runAdminShellScript(_ shellCommand: String) -> (ok: Bool, message: String) {
+        let escaped = shellCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escaped)\" with administrator privileges"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+
+        do {
+            try proc.run()
+        } catch {
+            return (false, "无法调用系统管理员授权")
+        }
+
+        var errData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            _ = outPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + 90.0) == .timedOut {
+            if proc.isRunning { proc.terminate() }
+            _ = exitSem.wait(timeout: .now() + 1.0)
+            _ = readGroup.wait(timeout: .now() + 1.0)
+            return (false, "管理员授权超时")
+        }
+        _ = readGroup.wait(timeout: .now() + 2.0)
+
+        if proc.terminationStatus == 0 {
+            return (true, "操作成功")
+        }
+        let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if errStr.contains("-128") || errStr.lowercased().contains("cancel") {
+            return (false, "已取消管理员授权")
+        }
+        return (false, errStr.isEmpty ? "系统操作失败" : "操作失败：\(errStr)")
+    }
+
     private func classifyLaunchItem(label: String) -> (name: String, redundant: Bool, note: String) {
         let l = label.lowercased()
         if l.contains("lemon") {
@@ -591,16 +724,26 @@ final class WorkloadsAndCleanupService {
         return label
     }
 
-    // MARK: - Subprocess Helper
+    // MARK: - Subprocess Helper (Deadlock-Free Concurrent Pipe Drain + DispatchSemaphore Timeout)
 
     private func runSubprocess(_ executable: String, arguments: [String], timeout: TimeInterval) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
 
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        proc.environment = env
+
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
 
         do {
             try proc.run()
@@ -608,16 +751,26 @@ final class WorkloadsAndCleanupService {
             return nil
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
+        // Drain stdout concurrently BEFORE waiting for exit so >64 KB outputs (e.g. `ps`) never deadlock
+        var outputData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
         }
-        if proc.isRunning {
-            proc.terminate()
+
+        let waitResult = exitSemaphore.wait(timeout: .now() + timeout)
+        if waitResult == .timedOut {
+            if proc.isRunning {
+                proc.terminate()
+            }
+            _ = exitSemaphore.wait(timeout: .now() + 0.5)
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return nil
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)
+        _ = readGroup.wait(timeout: .now() + 2.0)
+        return String(data: outputData, encoding: .utf8)
     }
 }

@@ -8,7 +8,7 @@ struct SwitchesTab: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Row 1: 3 Reversible Pro Scene Cards
+            // Row 1: 3 Reversible Scene Cards
             scenesStrip
 
             // Row 2: Instant Utility Actions Strip
@@ -19,17 +19,17 @@ struct SwitchesTab: View {
                 batteryLimitCard
             }
 
-            // Row 4: Native Zero-Sudo System Switches
+            // Row 4: Common System Switches
             switchesCard
 
-            // Row 4: Paired Bluetooth Audio Quick Connect
+            // Row 5: Paired Bluetooth Audio Quick Connect
             if !sw.bluetoothDevices.isEmpty {
                 bluetoothCard
             }
         }
     }
 
-    // MARK: - Pro Scenes
+    // MARK: - Scenes
 
     private var scenesStrip: some View {
         HStack(spacing: 8) {
@@ -116,11 +116,30 @@ struct SwitchesTab: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Battery Charge Limiter Card (80% Protection + One-Click Top Up)
+    // MARK: - Battery Charge Limiter Card (Native PowerUI + Legacy SMC Fallback)
 
     private var batteryLimitCard: some View {
         let bl = vm.batteryLimit
         let accent = Color(red: 0.16, green: 0.78, blue: 0.45)
+        let limitOptions = bl.availableLimits.isEmpty ? [80, 85, 90] : bl.availableLimits
+        let pillText: String = {
+            if bl.usesNativePowerUI {
+                if bl.isSystemCalibrating { return "例行校准中" }
+                return bl.statusLabel
+            }
+            if vm.showProMetrics && !bl.activeSMCKey.isEmpty {
+                return "\(bl.statusLabel) · \(bl.activeSMCKey)"
+            }
+            return bl.statusLabel
+        }()
+        let pillColor: Color = {
+            if bl.usesNativePowerUI {
+                if !bl.isEnabled { return .secondary }
+                if bl.isSystemCalibrating || bl.isTopUpActive { return .orange }
+                return accent
+            }
+            return bl.isEnabled ? (bl.isAuthorized ? (bl.isTopUpActive ? .orange : accent) : .orange) : .secondary
+        }()
 
         return GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
@@ -138,34 +157,35 @@ struct SwitchesTab: View {
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
 
-                    StatusPill(
-                        text: bl.activeSMCKey.isEmpty ? bl.statusLabel : "\(bl.statusLabel) · \(bl.activeSMCKey)",
-                        color: bl.isEnabled ? (bl.isAuthorized ? (bl.isTopUpActive ? .orange : accent) : .orange) : .secondary
-                    )
+                    StatusPill(text: pillText, color: pillColor)
 
                     Spacer(minLength: 4)
 
-                    PulseSwitch(
-                        isOn: Binding(
-                            get: { bl.isEnabled },
-                            set: { newVal in
-                                if newVal && !bl.isAuthorized {
-                                    bl.requestAuthorization()
-                                } else {
-                                    bl.isEnabled = newVal
+                    if !bl.isHardwareUnsupported {
+                        PulseSwitch(
+                            isOn: Binding(
+                                get: { bl.isEnabled },
+                                set: { newVal in
+                                    if bl.usesNativePowerUI {
+                                        bl.isEnabled = newVal
+                                    } else if newVal && !bl.isAuthorized {
+                                        bl.requestAuthorization()
+                                    } else {
+                                        bl.isEnabled = newVal
+                                    }
                                 }
-                            }
-                        ),
-                        tint: accent
-                    )
+                            ),
+                            tint: accent
+                        )
+                    }
                 }
 
-                if bl.isConflictingAppRunning {
+                if bl.isConflictingAppRunning && !bl.usesNativePowerUI {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.orange)
-                        Text("检测到 AlDente 等电池工具正在运行，建议先退出避免 SMC 冲突")
+                        Text("检测到其他电池限制工具正在运行，建议先退出避免冲突")
                             .font(.system(size: 9.8))
                             .foregroundStyle(.orange)
                             .lineLimit(1)
@@ -176,9 +196,72 @@ struct SwitchesTab: View {
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                 }
 
-                if bl.isHardwareUnsupported {
+                if bl.usesNativePowerUI {
+                    // Native macOS PowerUI: zero sudo, zero sailing delta, persists even after quitting app
+                    HStack(spacing: 6) {
+                        Text("上限")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 4) {
+                            ForEach(limitOptions, id: \.self) { pct in
+                                let selected = (bl.chargeLimit == pct)
+                                Button {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                        bl.chargeLimit = pct
+                                    }
+                                } label: {
+                                    Text("\(pct)%")
+                                        .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            Capsule().fill(selected ? accent.opacity(0.20) : Color.primary.opacity(0.06))
+                                        )
+                                        .foregroundStyle(selected ? accent : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                bl.toggleTopUp()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: bl.isTopUpActive ? "bolt.slash.fill" : "bolt.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(bl.isTopUpActive ? "取消充满" : "临时充满")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule().fill(bl.isTopUpActive ? Color.orange.opacity(0.18) : Color.accentColor.opacity(0.15))
+                            )
+                            .foregroundStyle(bl.isTopUpActive ? .orange : Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if bl.isSystemCalibrating {
+                        StatusPill(text: "系统例行校准充满中", color: .orange, icon: "sparkles")
+                    } else {
+                        Text("系统原生保护 · 退出软件后依然生效")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else if bl.isHardwareUnsupported {
                     HStack(spacing: 8) {
-                        Text("当前 macOS 已锁定 SMC 写键，请直接使用系统原生充电上限")
+                        Text("当前机型暂不支持限充，可在系统设置中管理")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -190,7 +273,7 @@ struct SwitchesTab: View {
                             HStack(spacing: 3.5) {
                                 Image(systemName: "gearshape.fill")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                Text("系统电池")
+                                Text("打开系统电池")
                                     .font(.system(size: 10, weight: .semibold))
                                     .lineLimit(1)
                             }
@@ -203,7 +286,7 @@ struct SwitchesTab: View {
                     }
                 } else if !bl.isAuthorized {
                     HStack(spacing: 8) {
-                        Text("写入 AppleSMC 需一次性管理员授权（零常驻进程）")
+                        Text("首次开启需授权电池控制权限")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -231,6 +314,7 @@ struct SwitchesTab: View {
                         .disabled(bl.isBusyAuthorizing)
                     }
                 } else {
+                    // Legacy SMC path
                     HStack(spacing: 6) {
                         Text("上限")
                             .font(.system(size: 10.5))
@@ -238,7 +322,7 @@ struct SwitchesTab: View {
                             .lineLimit(1)
 
                         HStack(spacing: 4) {
-                            ForEach([75, 80, 85, 90], id: \.self) { pct in
+                            ForEach(limitOptions, id: \.self) { pct in
                                 let selected = (bl.chargeLimit == pct)
                                 Button {
                                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -284,13 +368,13 @@ struct SwitchesTab: View {
                         .buttonStyle(.plain)
                     }
 
-                    // Sailing Mode (Custom hysteresis band to avoid battery micro-cycling)
+                    // Hysteresis band (plain copy: 回充缓冲)
                     HStack(spacing: 6) {
-                        Text("滑行回充")
+                        Text("回充缓冲")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        Text("低于 \(max(50, bl.chargeLimit - bl.sailingDelta))% 才补电")
+                        Text("低于 \(max(50, bl.chargeLimit - bl.sailingDelta))% 开始补电")
                             .font(.system(size: 9.8))
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
@@ -323,13 +407,13 @@ struct SwitchesTab: View {
         }
     }
 
-    // MARK: - Core Native Switches Card
+    // MARK: - Core System Switches Card
 
     private var switchesCard: some View {
         GlassCard(padding: 11) {
             VStack(spacing: 2) {
                 HStack {
-                    Label("系统原生开关", systemImage: "switch.2")
+                    Label("常用开关", systemImage: "switch.2")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     if sw.activeSwitchCount > 0 {
@@ -397,6 +481,10 @@ struct SwitchesTab: View {
 
     private func switchRow(_ id: SwitchID) -> some View {
         let on = sw.isOn(id)
+        let smartHint = (vm.isOllamaReachable || !vm.ollamaModels.isEmpty)
+            ? "智能防休眠（会议 / AI 模型 / 高速下载时自动开启）"
+            : "智能防休眠（会议或高速下载时自动开启）"
+
         return VStack(spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: id.icon)
@@ -431,7 +519,7 @@ struct SwitchesTab: View {
                                 .lineLimit(1)
                         }
                     }
-                    Text(id.subtitle)
+                    Text(plainSubtitle(for: id))
                         .font(.system(size: 9.8))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -482,13 +570,13 @@ struct SwitchesTab: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // Smart Keep Awake (Auto-Caffeine for Meetings / Ollama / Heavy Downloads)
+            // Smart Keep Awake
             if id == .keepAwake {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(sw.smartKeepAwakeEnabled ? id.accentColor : .secondary)
-                    Text("智能防休眠（会议 / Ollama / 高速下载自动触发）")
+                    Text(smartHint)
                         .font(.system(size: 9.8))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -540,13 +628,21 @@ struct SwitchesTab: View {
         }
     }
 
+    private func plainSubtitle(for id: SwitchID) -> String {
+        switch id {
+        case .keepAwake: return "防止息屏与自动休眠"
+        case .nightShift: return "调暖屏幕色温，夜间更护眼"
+        default: return id.subtitle
+        }
+    }
+
     // MARK: - Paired Bluetooth Audio Quick Connect
 
     private var bluetoothCard: some View {
         GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("蓝牙耳机 / 音频直连", systemImage: "headphones")
+                    Label("蓝牙耳机与音频", systemImage: "headphones")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()

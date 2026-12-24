@@ -44,6 +44,12 @@ final class PulseViewModel {
 
     var isScanningCleanup = false
     var isScanningLaunchItems = false
+    var isLoadingWorkloads = false
+    var isOptimizing = false
+    var quickOptimizeResult: QuickOptimizeResult? = nil
+    var cachedCleanableBytes: UInt64 = 0
+    var busyLaunchItemID: String? = nil
+    var isBatchDisablingLaunchItems = false
     var unloadingOllamaModel: String? = nil
     var busyContainerID: String? = nil
     var copiedLaunchItemID: String? = nil
@@ -57,7 +63,7 @@ final class PulseViewModel {
         didSet {
             if selectedTab == .cleanup {
                 let stale = lastCleanupScan.map { Date().timeIntervalSince($0) > 20 } ?? true
-                if stale && !isScanningCleanup {
+                if (cleanupTargets.isEmpty || stale) && !isScanningCleanup {
                     Task { await scanCleanupAndLaunchItems() }
                 }
             } else if selectedTab == .workloads {
@@ -108,7 +114,14 @@ final class PulseViewModel {
             if showGPUInMenuBar && menuBarMinimalMode { menuBarMinimalMode = false }
             onStatusBarUpdate?()
             if showGPUInMenuBar {
-                Task { await pollFastMetrics(includeGPU: true, includeThermal: showTempInMenuBar || showBatInMenuBar, includeDisk: false) }
+                Task {
+                    await pollFastMetrics(
+                        includeGPU: true,
+                        includeThermalSensors: showTempInMenuBar,
+                        includeBatteryOnly: !showTempInMenuBar && showBatInMenuBar,
+                        includeDisk: false
+                    )
+                }
             }
         }
     }
@@ -124,7 +137,14 @@ final class PulseViewModel {
             if showTempInMenuBar && menuBarMinimalMode { menuBarMinimalMode = false }
             onStatusBarUpdate?()
             if showTempInMenuBar {
-                Task { await pollFastMetrics(includeGPU: false, includeThermal: true, includeDisk: false) }
+                Task {
+                    await pollFastMetrics(
+                        includeGPU: false,
+                        includeThermalSensors: true,
+                        includeBatteryOnly: false,
+                        includeDisk: false
+                    )
+                }
             }
         }
     }
@@ -134,8 +154,20 @@ final class PulseViewModel {
             if showBatInMenuBar && menuBarMinimalMode { menuBarMinimalMode = false }
             onStatusBarUpdate?()
             if showBatInMenuBar {
-                Task { await pollFastMetrics(includeGPU: false, includeThermal: true, includeDisk: false) }
+                Task {
+                    await pollFastMetrics(
+                        includeGPU: false,
+                        includeThermalSensors: false,
+                        includeBatteryOnly: true,
+                        includeDisk: false
+                    )
+                }
             }
+        }
+    }
+    var showProMetrics: Bool {
+        didSet {
+            UserDefaults.standard.set(showProMetrics, forKey: "PulseBar.showProMetrics")
         }
     }
     var globalHotkeysEnabled: Bool {
@@ -176,6 +208,7 @@ final class PulseViewModel {
                 showMemInMenuBar = true
                 showGPUInMenuBar = true
             }
+            UserDefaults.standard.set(newValue.rawValue, forKey: "PulseBar.menuBarStyle")
             onStatusBarUpdate?()
         }
     }
@@ -233,6 +266,7 @@ final class PulseViewModel {
     private var tickCount = 0
     private var lastCleanupScan: Date? = nil
     private var isPollingMetrics = false
+    private var isRefreshingWorkloads = false
 
     // Cached App Icons by path
     private var iconCache: [String: NSImage] = [:]
@@ -243,22 +277,23 @@ final class PulseViewModel {
         self.refreshInterval = savedInterval >= 1.5 ? savedInterval : 3.0
 
         // Migrate legacy menuBarStyle if modular keys not set yet
-        let legacyStyle = defaults.string(forKey: "PulseBar.menuBarStyle")
+        let storedStyle = MenuBarDisplayStyle.fromStored(defaults.string(forKey: "PulseBar.menuBarStyle"))
         if defaults.object(forKey: "PulseBar.menuBarMinimalMode") != nil {
             self.menuBarMinimalMode = defaults.bool(forKey: "PulseBar.menuBarMinimalMode")
         } else {
-            self.menuBarMinimalMode = (legacyStyle == MenuBarDisplayStyle.minimal.rawValue)
+            self.menuBarMinimalMode = (storedStyle == .minimal)
         }
         self.showCPUInMenuBar = defaults.object(forKey: "PulseBar.showCPUInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showCPUInMenuBar") : true
         self.showMemInMenuBar = defaults.object(forKey: "PulseBar.showMemInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showMemInMenuBar") : true
         if defaults.object(forKey: "PulseBar.showGPUInMenuBar") != nil {
             self.showGPUInMenuBar = defaults.bool(forKey: "PulseBar.showGPUInMenuBar")
         } else {
-            self.showGPUInMenuBar = (legacyStyle == MenuBarDisplayStyle.pro.rawValue)
+            self.showGPUInMenuBar = (storedStyle == .pro)
         }
         self.showNetInMenuBar = defaults.object(forKey: "PulseBar.showNetInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showNetInMenuBar") : true
         self.showTempInMenuBar = defaults.object(forKey: "PulseBar.showTempInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showTempInMenuBar") : false
         self.showBatInMenuBar = defaults.object(forKey: "PulseBar.showBatInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showBatInMenuBar") : false
+        self.showProMetrics = defaults.object(forKey: "PulseBar.showProMetrics") != nil ? defaults.bool(forKey: "PulseBar.showProMetrics") : false
         self.globalHotkeysEnabled = defaults.object(forKey: "PulseBar.globalHotkeysEnabled") != nil ? defaults.bool(forKey: "PulseBar.globalHotkeysEnabled") : true
 
         if UserDefaults.standard.object(forKey: "PulseBar.pauseOnSleep") != nil {
@@ -319,8 +354,14 @@ final class PulseViewModel {
         Task {
             try? await Task.sleep(for: .milliseconds(250))
             let needGPU = (!menuBarMinimalMode && showGPUInMenuBar)
-            let needTherm = (!menuBarMinimalMode && (showTempInMenuBar || showBatInMenuBar)) || batteryLimit.isEnabled
-            await pollFastMetrics(includeGPU: needGPU, includeThermal: needTherm, includeDisk: false)
+            let needThermalSensors = (!menuBarMinimalMode && showTempInMenuBar)
+            let needBatteryOnly = !needThermalSensors && ((!menuBarMinimalMode && showBatInMenuBar) || batteryLimit.isEnabled)
+            await pollFastMetrics(
+                includeGPU: needGPU,
+                includeThermalSensors: needThermalSensors,
+                includeBatteryOnly: needBatteryOnly,
+                includeDisk: false
+            )
             restartTimer()
         }
 
@@ -342,6 +383,127 @@ final class PulseViewModel {
             return .moderate
         }
         return .healthy
+    }
+
+    var overviewHeadline: OverviewHeadline {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let bgApps = processes.filter { !$0.isProtected && $0.id != myPID && $0.id != frontmostPID }
+        let topMemHog = bgApps.max(by: { $0.rssBytes < $1.rssBytes })
+        let topCPUHog = bgApps.max(by: { $0.cpuPercent < $1.cpuPercent })
+        let topOllama = ollamaModels.max(by: { $0.vramBytes < $1.vramBytes })
+        let cleanable = cleanupTargets.isEmpty ? cachedCleanableBytes : totalReclaimableDiskBytes
+
+        // 1. Tight memory
+        if memory.health == .high || memory.health == .moderate {
+            let status = memory.health == .high ? "内存吃紧" : "内存偏紧"
+            if let hog = topMemHog, hog.rssBytes >= 1_500_000_000,
+               (topOllama == nil || hog.rssBytes >= (topOllama?.vramBytes ?? 0)) {
+                return OverviewHeadline(
+                    statusText: status,
+                    detailText: "\(hog.name) 占了 \(Formatters.bytes(hog.rssBytes))，建议释放",
+                    actionTitle: "一键提速",
+                    isUrgent: true,
+                    color: memory.health.color
+                )
+            }
+            if let model = topOllama, model.vramBytes >= 1_500_000_000 {
+                return OverviewHeadline(
+                    statusText: status,
+                    detailText: "\(model.name) 占了 \(Formatters.bytes(model.vramBytes))，可一键卸载",
+                    actionTitle: "一键提速",
+                    isUrgent: true,
+                    color: memory.health.color
+                )
+            }
+            return OverviewHeadline(
+                statusText: status,
+                detailText: "剩余可用 \(Formatters.bytes(memory.availableBytes))，建议清理释放",
+                actionTitle: "一键提速",
+                isUrgent: true,
+                color: memory.health.color
+            )
+        }
+
+        // 2. Large Ollama model resident even if memory still healthy
+        if let model = topOllama, model.vramBytes >= 8_000_000_000, memory.pressurePercent >= 45 {
+            return OverviewHeadline(
+                statusText: "AI 模型占用较高",
+                detailText: "\(model.name) 占了 \(Formatters.bytes(model.vramBytes))，不用时可一键卸载",
+                actionTitle: "一键优化",
+                isUrgent: false,
+                color: HealthLevel.moderate.color
+            )
+        }
+
+        // 3. High CPU hog
+        if cpu.health == .high || cpu.health == .moderate {
+            let status = cpu.health == .high ? "电脑负载较高" : "电脑较忙"
+            if let hog = topCPUHog, hog.cpuPercent >= 40 {
+                return OverviewHeadline(
+                    statusText: status,
+                    detailText: "\(hog.name) 正在高负载运行",
+                    actionTitle: "一键提速",
+                    isUrgent: cpu.health == .high,
+                    color: cpu.health.color
+                )
+            }
+            return OverviewHeadline(
+                statusText: status,
+                detailText: "当前处理器占用 \(Int(cpu.totalPercent.rounded()))%",
+                actionTitle: "一键优化",
+                isUrgent: cpu.health == .high,
+                color: cpu.health.color
+            )
+        }
+
+        // 4. High thermal
+        if thermal.thermalHealth == .high {
+            return OverviewHeadline(
+                statusText: "机身偏烫",
+                detailText: "芯片温度 \(Int(thermal.socPeakTempC.rounded()))°C，建议减少后台负载",
+                actionTitle: "一键优化",
+                isUrgent: true,
+                color: thermal.thermalHealth.color
+            )
+        }
+
+        // 5. Low disk (< 20 GB)
+        if disk.totalBytes > 0 && disk.availableBytes < 20_000_000_000 {
+            let detail = cleanable > 100_000_000
+                ? "仅剩 \(Formatters.diskBytes(disk.availableBytes))，可清理 \(Formatters.diskBytes(cleanable)) 缓存"
+                : "磁盘仅剩 \(Formatters.diskBytes(disk.availableBytes))，建议清理"
+            return OverviewHeadline(
+                statusText: "空间不足",
+                detailText: detail,
+                actionTitle: "一键清理",
+                isUrgent: true,
+                color: HealthLevel.high.color
+            )
+        }
+
+        // 6. Cleanable cache > 200 MB
+        if cleanable > 200_000_000 {
+            return OverviewHeadline(
+                statusText: "电脑很流畅",
+                detailText: "有 \(Formatters.diskBytes(cleanable)) 缓存可清理",
+                actionTitle: "一键优化",
+                isUrgent: false,
+                color: HealthLevel.healthy.color
+            )
+        }
+
+        // 7. Healthy default
+        let healthyDetail = disk.totalBytes > 0
+            ? "内存\(memory.health.memoryLabel) · 磁盘剩余 \(Formatters.diskBytes(disk.availableBytes))"
+            : "内存\(memory.health.memoryLabel) · 运行状态良好"
+        return OverviewHeadline(
+            statusText: "电脑很流畅",
+            detailText: healthyDetail,
+            actionTitle: "一键优化",
+            isUrgent: false,
+            color: HealthLevel.healthy.color
+        )
     }
 
     var sortedProcesses: [ProcessEntry] {
@@ -410,7 +572,7 @@ final class PulseViewModel {
             switches.syncAllStates(includeBluetooth: true)
         }
         Task {
-            await pollFastMetrics(includeGPU: true, includeThermal: true, includeDisk: true)
+            await pollFastMetrics(includeGPU: true, includeThermalSensors: true, includeBatteryOnly: false, includeDisk: true)
             if selectedTab == .workloads {
                 await refreshWorkloads(includePorts: true)
             } else if selectedTab == .overview {
@@ -426,16 +588,19 @@ final class PulseViewModel {
     func onPopoverClosed() {
         isPopoverOpen = false
         frozenProcessOrder = nil
-        // Immediately drop transient UI/process caches so idle RAM stays rock-bottom
+        quickOptimizeResult = nil
+        // Immediately drop transient UI/process/cleanup caches so idle RAM stays rock-bottom
         iconCache.removeAll(keepingCapacity: false)
         processes.removeAll(keepingCapacity: false)
         listeningPorts.removeAll(keepingCapacity: false)
+        cleanupTargets.removeAll(keepingCapacity: false)
+        launchItems.removeAll(keepingCapacity: false)
         switches.onPopoverClosed()
     }
 
     func manualRefresh() {
         Task {
-            await pollFastMetrics(includeGPU: true, includeThermal: true, includeDisk: true)
+            await pollFastMetrics(includeGPU: true, includeThermalSensors: true, includeBatteryOnly: false, includeDisk: true)
             await refreshWorkloads()
             if selectedTab == .cleanup {
                 await scanCleanupAndLaunchItems()
@@ -464,13 +629,15 @@ final class PulseViewModel {
 
                 let isOverviewVisible = self.isPopoverOpen && self.selectedTab == .overview
                 let needGPU = isOverviewVisible || (!self.menuBarMinimalMode && self.showGPUInMenuBar)
+                let needThermalSensors = isOverviewVisible || (!self.menuBarMinimalMode && self.showTempInMenuBar)
                 let needBatteryCheck = self.batteryLimit.isEnabled && !self.batteryLimit.isHardwareUnsupported && (self.tickCount % 10 == 0)
-                let needThermal = isOverviewVisible || (!self.menuBarMinimalMode && (self.showTempInMenuBar || self.showBatInMenuBar)) || needBatteryCheck
+                let needBatteryOnly = !needThermalSensors && ((!self.menuBarMinimalMode && self.showBatInMenuBar) || needBatteryCheck)
                 let needDisk = isOverviewVisible && (self.tickCount % 3 == 0)
 
                 await self.pollFastMetrics(
                     includeGPU: needGPU,
-                    includeThermal: needThermal,
+                    includeThermalSensors: needThermalSensors,
+                    includeBatteryOnly: needBatteryOnly,
                     includeDisk: needDisk
                 )
 
@@ -497,15 +664,30 @@ final class PulseViewModel {
         }
         nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.isSleeping = false
-                await self?.pollFastMetrics(includeGPU: true, includeThermal: true, includeDisk: true)
+                guard let self else { return }
+                self.isSleeping = false
+                let isOverviewVisible = self.isPopoverOpen && self.selectedTab == .overview
+                let needGPU = isOverviewVisible || (!self.menuBarMinimalMode && self.showGPUInMenuBar)
+                let needThermalSensors = isOverviewVisible || (!self.menuBarMinimalMode && self.showTempInMenuBar)
+                let needBatteryOnly = !needThermalSensors && ((!self.menuBarMinimalMode && self.showBatInMenuBar) || self.batteryLimit.isEnabled)
+                await self.pollFastMetrics(
+                    includeGPU: needGPU,
+                    includeThermalSensors: needThermalSensors,
+                    includeBatteryOnly: needBatteryOnly,
+                    includeDisk: isOverviewVisible
+                )
             }
         }
     }
 
     // MARK: - Telemetry Polling
 
-    private func pollFastMetrics(includeGPU: Bool, includeThermal: Bool, includeDisk: Bool) async {
+    private func pollFastMetrics(
+        includeGPU: Bool,
+        includeThermalSensors: Bool,
+        includeBatteryOnly: Bool = false,
+        includeDisk: Bool
+    ) async {
         guard !isPollingMetrics else { return }
         isPollingMetrics = true
         defer { isPollingMetrics = false }
@@ -522,7 +704,14 @@ final class PulseViewModel {
                 let selfVal = sys.readSelfFootprint()
 
                 let gpuVal: GPUMetrics? = includeGPU ? silicon.readGPU() : nil
-                let thermVal: ThermalAndPowerMetrics? = includeThermal ? silicon.readThermalAndPower() : nil
+                let thermVal: ThermalAndPowerMetrics?
+                if includeThermalSensors {
+                    thermVal = silicon.readThermalAndPower()
+                } else if includeBatteryOnly {
+                    thermVal = silicon.readSmartBatteryOnly()
+                } else {
+                    thermVal = nil
+                }
                 let diskVal: DiskMetrics? = includeDisk ? sys.readDisk() : nil
 
                 return (cpuVal, memVal, netVal, upVal, selfVal, gpuVal, thermVal, diskVal)
@@ -537,8 +726,24 @@ final class PulseViewModel {
 
         if let g = snapshot.5 { self.gpu = g }
         if let t = snapshot.6 {
-            self.thermal = t
-            self.batteryLimit.evaluate(thermal: t)
+            if includeThermalSensors {
+                self.thermal = t
+            } else {
+                var merged = self.thermal
+                merged.hasBattery = t.hasBattery
+                merged.batteryPercent = t.batteryPercent
+                merged.batteryHealthPercent = t.batteryHealthPercent
+                merged.cycleCount = t.cycleCount
+                merged.isCharging = t.isCharging
+                merged.externalConnected = t.externalConnected
+                merged.adapterWatts = t.adapterWatts
+                merged.batteryPowerWatts = t.batteryPowerWatts
+                if t.batteryTempC > 0 {
+                    merged.batteryTempC = t.batteryTempC
+                }
+                self.thermal = merged
+            }
+            self.batteryLimit.evaluate(thermal: self.thermal)
         }
         if let d = snapshot.7 { self.disk = d }
 
@@ -560,12 +765,23 @@ final class PulseViewModel {
     }
 
     func refreshWorkloads(includePorts: Bool = true) async {
+        guard !isRefreshingWorkloads else { return }
+        isRefreshingWorkloads = true
+        if processes.isEmpty {
+            isLoadingWorkloads = true
+        }
+        defer {
+            isRefreshingWorkloads = false
+            isLoadingWorkloads = false
+        }
+
         let svc = workloadService
+        async let procsTask = Task.detached(priority: .utility) { svc.fetchProcesses() }.value
+        async let containersTask = Task.detached(priority: .utility) { svc.fetchDockerContainers() }.value
+        async let portsTask = Task.detached(priority: .utility) { includePorts ? svc.fetchListeningPorts() : [] }.value
         async let ollamaTask = svc.fetchOllamaStatus()
-        let (procs, containers, ports) = await Task.detached(priority: .utility) {
-            (svc.fetchProcesses(), svc.fetchDockerContainers(), includePorts ? svc.fetchListeningPorts() : [])
-        }.value
-        let ollama = await ollamaTask
+
+        let (procs, containers, ports, ollama) = await (procsTask, containersTask, portsTask, ollamaTask)
 
         self.processes = procs
         self.dockerContainers = containers
@@ -576,17 +792,115 @@ final class PulseViewModel {
         self.ollamaModels = ollama.models
     }
 
-    /// Lightweight overview summary refresh (skips heavy `ps` + `lsof` scans when user is just checking Overview).
+    /// Lightweight overview summary refresh (only scans processes when memory/CPU is elevated so headline can name the top app).
     private func refreshOverviewServicesOnly() async {
         let svc = workloadService
+        let needProcessesForHeadline = (memory.health != .healthy || cpu.health != .healthy) && processes.isEmpty
         async let ollamaTask = svc.fetchOllamaStatus()
-        let containers = await Task.detached(priority: .utility) {
-            svc.fetchDockerContainers()
-        }.value
-        let ollama = await ollamaTask
+        async let containersTask = Task.detached(priority: .utility) { svc.fetchDockerContainers() }.value
+        async let procsTask: [ProcessEntry]? = needProcessesForHeadline
+            ? Task.detached(priority: .utility) { svc.fetchProcesses() }.value
+            : nil
+
+        let (ollama, containers, procs) = await (ollamaTask, containersTask, procsTask)
         self.dockerContainers = containers
         self.isOllamaReachable = ollama.isReachable
         self.ollamaModels = ollama.models
+        if let procs {
+            self.processes = procs
+        }
+    }
+
+    // MARK: - Honest 2-Phase Quick Optimize
+
+    func runQuickOptimize() {
+        guard !isOptimizing else { return }
+        isOptimizing = true
+        let svc = workloadService
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+
+        Task {
+            // Phase A: Scan & clean safe whitelisted caches/logs (skip trash if requiresFullDiskAccess) + flush DNS
+            let (freedBytes, dnsFlushed, remainingCleanable, rescannedTargets) = await Task.detached(priority: .userInitiated) {
+                let targets = svc.scanCleanupTargets()
+                let safeTargets = targets.filter { !$0.requiresFullDiskAccess && $0.sizeBytes > 0 }
+                let freed = safeTargets.reduce(UInt64(0)) { $0 + svc.cleanTarget($1) }
+                let dnsOK = svc.flushDNSCache()
+                let afterTargets = svc.scanCleanupTargets()
+                let remaining = afterTargets.filter { !$0.requiresFullDiskAccess }.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+                return (freed, dnsOK, remaining, afterTargets)
+            }.value
+
+            // Phase B: Fresh processes & Ollama status concurrently for honest memory release options
+            async let procsTask = Task.detached(priority: .userInitiated) { svc.fetchProcesses() }.value
+            async let ollamaTask = svc.fetchOllamaStatus()
+            let (freshProcs, ollama) = await (procsTask, ollamaTask)
+
+            self.processes = freshProcs
+            self.isOllamaReachable = ollama.isReachable
+            self.ollamaModels = ollama.models
+            self.cleanupTargets = rescannedTargets
+            self.cachedCleanableBytes = remainingCleanable
+            self.lastCleanupScan = Date()
+
+            let heavyApps = Array(
+                freshProcs
+                    .filter { !$0.isProtected && $0.id != myPID && $0.id != frontmostPID && $0.rssBytes >= 1_200_000_000 }
+                    .sorted { $0.rssBytes > $1.rssBytes }
+                    .prefix(3)
+            )
+
+            self.quickOptimizeResult = QuickOptimizeResult(
+                freedBytes: freedBytes,
+                dnsFlushed: dnsFlushed,
+                heavyApps: heavyApps,
+                ollamaModels: ollama.models
+            )
+            self.isOptimizing = false
+
+            await self.pollFastMetrics(
+                includeGPU: true,
+                includeThermalSensors: true,
+                includeBatteryOnly: false,
+                includeDisk: true
+            )
+
+            if freedBytes > 0 {
+                let dnsSuffix = dnsFlushed ? " · 已刷新网络缓存" : ""
+                self.showToast("已释放 \(Formatters.diskBytes(freedBytes)) 空间\(dnsSuffix)", icon: "sparkles")
+            } else if dnsFlushed {
+                self.showToast("缓存已很干净 · 已刷新网络缓存", icon: "checkmark.circle.fill")
+            } else {
+                self.showToast("系统优化完成", icon: "checkmark.circle.fill")
+            }
+        }
+    }
+
+    func dismissQuickOptimizeResult() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            quickOptimizeResult = nil
+        }
+    }
+
+    func quitHeavyAppFromOptimize(_ entry: ProcessEntry) {
+        guard !entry.isProtected else {
+            showToast("系统关键进程受保护，无法结束", icon: "shield.lefthalf.filled", isError: true)
+            return
+        }
+        let ok = workloadService.terminateProcess(pid: entry.id, force: false)
+        if ok {
+            frozenProcessOrder = nil
+            quickOptimizeResult?.heavyApps.removeAll { $0.id == entry.id }
+            showToast("已安全关闭 \(entry.name)，释放约 \(Formatters.bytes(entry.rssBytes))", icon: "checkmark.circle.fill")
+            Task {
+                try? await Task.sleep(for: .milliseconds(650))
+                await refreshWorkloads(includePorts: selectedTab == .workloads)
+                await pollFastMetrics(includeGPU: true, includeThermalSensors: true, includeBatteryOnly: false, includeDisk: false)
+            }
+        } else {
+            showToast("无法关闭 \(entry.name)（可能需要手动退出）", icon: "exclamationmark.triangle.fill", isError: true)
+        }
     }
 
     // MARK: - Global Hotkeys, Ports, Network & Diagnostics Helpers
@@ -656,7 +970,7 @@ final class PulseViewModel {
         OS: \(hardware.macOSVersion)
         Footprint: \(Formatters.bytes(selfFootprint.memoryBytes)) | CPU \(String(format: "%.1f%%", selfFootprint.cpuPercent))
         Network: \(network.primaryInterface) IP=\(network.localIPv4) Proxy=\(network.proxySummary)
-        BatteryLimit: enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) unsupported=\(batteryLimit.isHardwareUnsupported) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
+        BatteryLimit: backend=\(batteryLimit.backend.rawValue) enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) unsupported=\(batteryLimit.isHardwareUnsupported) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
         BarHider: enabled=\(barHiderEnabled) collapsed=\(barHiderIsCollapsed) nativeMenuBarAgent=\(hasSystemNativeBarHider) \(hiderGeo)
         \(screensDesc)
         """
@@ -675,6 +989,7 @@ final class PulseViewModel {
         }.value
 
         self.cleanupTargets = targets
+        self.cachedCleanableBytes = targets.filter { !$0.requiresFullDiskAccess }.reduce(0) { $0 + $1.sizeBytes }
         self.launchItems = items
         self.lastCleanupScan = Date()
         self.isScanningCleanup = false
@@ -742,7 +1057,7 @@ final class PulseViewModel {
             Task {
                 try? await Task.sleep(for: .milliseconds(650))
                 await refreshWorkloads()
-                await pollFastMetrics(includeGPU: true, includeThermal: true, includeDisk: false)
+                await pollFastMetrics(includeGPU: true, includeThermalSensors: true, includeBatteryOnly: false, includeDisk: false)
             }
         } else {
             showToast("无法结束 \(entry.name)（可能需要管理员权限）", icon: "exclamationmark.triangle.fill", isError: true)
@@ -756,10 +1071,11 @@ final class PulseViewModel {
             let ok = await svc.unloadOllamaModel(name: model.name)
             self.unloadingOllamaModel = nil
             if ok {
+                self.quickOptimizeResult?.ollamaModels.removeAll { $0.name == model.name }
                 self.showToast("已卸载 \(model.name)，释放约 \(Formatters.bytes(model.vramBytes))", icon: "sparkles")
                 try? await Task.sleep(for: .milliseconds(450))
                 await self.refreshWorkloads()
-                await self.pollFastMetrics(includeGPU: true, includeThermal: true, includeDisk: false)
+                await self.pollFastMetrics(includeGPU: true, includeThermalSensors: true, includeBatteryOnly: false, includeDisk: false)
             } else {
                 self.showToast("卸载模型失败，请确认 Ollama 正在运行", icon: "xmark.circle.fill", isError: true)
             }
@@ -797,7 +1113,7 @@ final class PulseViewModel {
                 svc.cleanTarget(target)
             }.value
             await self.scanCleanupAndLaunchItems()
-            await self.pollFastMetrics(includeGPU: false, includeThermal: false, includeDisk: true)
+            await self.pollFastMetrics(includeGPU: false, includeThermalSensors: false, includeBatteryOnly: false, includeDisk: true)
             if freed > 0 {
                 self.showToast("已清理「\(target.title)」，释放 \(Formatters.diskBytes(freed))", icon: "sparkles")
             } else {
@@ -819,7 +1135,7 @@ final class PulseViewModel {
                 targets.reduce(UInt64(0)) { $0 + svc.cleanTarget($1) }
             }.value
             await self.scanCleanupAndLaunchItems()
-            await self.pollFastMetrics(includeGPU: false, includeThermal: false, includeDisk: true)
+            await self.pollFastMetrics(includeGPU: false, includeThermalSensors: false, includeBatteryOnly: false, includeDisk: true)
             self.showToast("一键清理完成，共释放 \(Formatters.diskBytes(totalFreed))", icon: "sparkles")
         }
     }
@@ -831,27 +1147,91 @@ final class PulseViewModel {
         }
     }
 
+    func openSystemLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+            showToast("已打开系统登录项设置", icon: "gearshape")
+        }
+    }
+
     func toggleLaunchItem(_ item: BackgroundLaunchItem) {
+        guard busyLaunchItemID == nil else { return }
+        busyLaunchItemID = item.id
+        let svc = workloadService
+        let enable = (item.status == .disabled)
+
         if item.scope == .userAgent {
-            let svc = workloadService
             Task {
-                _ = await Task.detached(priority: .userInitiated) {
+                let ok = await Task.detached(priority: .userInitiated) {
                     svc.toggleUserLaunchItem(item)
                 }.value
                 await self.scanCleanupAndLaunchItems()
-                self.showToast(item.status == .disabled ? "已启用 \(item.displayName)" : "已禁用 \(item.displayName)", icon: "power")
+                self.busyLaunchItemID = nil
+                if ok {
+                    self.showToast(enable ? "已开启 \(item.displayName)" : "已关闭 \(item.displayName)", icon: "power")
+                } else {
+                    self.showToast("操作 \(item.displayName) 失败", icon: "exclamationmark.triangle.fill", isError: true)
+                }
             }
         } else {
-            let cmd = workloadService.sudoDisableCommand(for: item)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(cmd, forType: .string)
-            copiedLaunchItemID = item.id
-            showToast("系统级需 sudo：已复制禁用命令，粘贴到终端即可", icon: "doc.on.clipboard")
             Task {
-                try? await Task.sleep(for: .seconds(1.8))
-                if self.copiedLaunchItemID == item.id {
-                    self.copiedLaunchItemID = nil
+                let result = await Task.detached(priority: .userInitiated) {
+                    svc.setSystemLaunchItemEnabled(item, enable: enable)
+                }.value
+                if result.ok {
+                    await self.scanCleanupAndLaunchItems()
+                    self.busyLaunchItemID = nil
+                    self.showToast(enable ? "已开启 \(item.displayName)" : "已关闭 \(item.displayName)", icon: "checkmark.circle.fill")
+                } else {
+                    self.busyLaunchItemID = nil
+                    let msg = result.message.isEmpty ? "操作已取消或未获管理员授权" : result.message
+                    self.showToast(msg, icon: "exclamationmark.triangle.fill", isError: true)
                 }
+            }
+        }
+    }
+
+    func disableAllRedundantLaunchItems() {
+        guard !isBatchDisablingLaunchItems else { return }
+        let redundant = actionableRedundantLaunchItems
+        guard !redundant.isEmpty else {
+            showToast("没有待精简的后台自启项", icon: "checkmark.circle.fill")
+            return
+        }
+
+        isBatchDisablingLaunchItems = true
+        let userItems = redundant.filter { $0.scope == .userAgent }
+        let systemItems = redundant.filter { $0.scope != .userAgent }
+        let svc = workloadService
+
+        Task {
+            var disabledUserCount = 0
+            if !userItems.isEmpty {
+                disabledUserCount = await Task.detached(priority: .userInitiated) {
+                    userItems.reduce(0) { acc, item in
+                        acc + (svc.toggleUserLaunchItem(item) ? 1 : 0)
+                    }
+                }.value
+            }
+
+            var sysResult: (ok: Bool, count: Int, message: String) = (true, 0, "")
+            if !systemItems.isEmpty {
+                sysResult = await Task.detached(priority: .userInitiated) {
+                    svc.disableSystemLaunchItemsBatch(systemItems)
+                }.value
+            }
+
+            await self.scanCleanupAndLaunchItems()
+            self.isBatchDisablingLaunchItems = false
+
+            let totalDisabled = disabledUserCount + (sysResult.ok ? sysResult.count : 0)
+            if totalDisabled > 0 {
+                self.showToast("已一键停用 \(totalDisabled) 个冗余后台项", icon: "checkmark.circle.fill")
+            } else if !sysResult.ok {
+                let msg = sysResult.message.isEmpty ? "已取消管理员授权" : sysResult.message
+                self.showToast(msg, icon: "exclamationmark.triangle.fill", isError: true)
+            } else {
+                self.showToast("未发现可停用的冗余项", icon: "info.circle")
             }
         }
     }

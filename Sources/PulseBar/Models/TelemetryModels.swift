@@ -100,6 +100,38 @@ enum HealthLevel: String, Sendable {
         case .high: return Color(red: 1.0, green: 0.27, blue: 0.23)
         }
     }
+
+    var overallLabel: String {
+        switch self {
+        case .healthy: return "流畅"
+        case .moderate: return "偏忙"
+        case .high: return "偏卡"
+        }
+    }
+
+    var loadLabel: String {
+        switch self {
+        case .healthy: return "轻松"
+        case .moderate: return "忙碌"
+        case .high: return "高载"
+        }
+    }
+
+    var memoryLabel: String {
+        switch self {
+        case .healthy: return "充裕"
+        case .moderate: return "偏紧"
+        case .high: return "吃紧"
+        }
+    }
+
+    var tempLabel: String {
+        switch self {
+        case .healthy: return "凉爽"
+        case .moderate: return "温热"
+        case .high: return "偏烫"
+        }
+    }
 }
 
 // MARK: - Core Telemetry Models
@@ -228,7 +260,7 @@ struct SelfFootprint: Sendable {
 
 // MARK: - Workloads & Cleanup Models
 
-struct ProcessEntry: Identifiable, Sendable {
+struct ProcessEntry: Identifiable, Equatable, Sendable {
     let id: Int32
     let name: String
     let path: String
@@ -237,7 +269,7 @@ struct ProcessEntry: Identifiable, Sendable {
     let isProtected: Bool
 }
 
-struct OllamaModelEntry: Identifiable, Sendable {
+struct OllamaModelEntry: Identifiable, Equatable, Sendable {
     var id: String { name }
     let name: String
     let sizeBytes: UInt64
@@ -245,6 +277,21 @@ struct OllamaModelEntry: Identifiable, Sendable {
     let parameterSize: String
     let quantization: String
     let contextLength: Int
+}
+
+struct QuickOptimizeResult: Equatable, Sendable {
+    let freedBytes: UInt64
+    let dnsFlushed: Bool
+    var heavyApps: [ProcessEntry]
+    var ollamaModels: [OllamaModelEntry]
+}
+
+struct OverviewHeadline: Equatable, Sendable {
+    let statusText: String
+    let detailText: String
+    let actionTitle: String
+    let isUrgent: Bool
+    let color: Color
 }
 
 struct DockerContainerEntry: Identifiable, Sendable {
@@ -291,9 +338,17 @@ enum CleanupCategory: String, Sendable {
 }
 
 enum LaunchItemScope: String, Sendable {
-    case userAgent = "用户级"
-    case globalAgent = "系统 Agent"
-    case globalDaemon = "系统 Daemon"
+    case userAgent = "当前用户"
+    case globalAgent = "系统自启"
+    case globalDaemon = "系统后台"
+
+    var proLabel: String {
+        switch self {
+        case .userAgent: return "用户级"
+        case .globalAgent: return "系统 Agent"
+        case .globalDaemon: return "系统 Daemon"
+        }
+    }
 }
 
 enum LaunchItemStatus: String, Sendable {
@@ -325,7 +380,7 @@ struct MetricPoint: Identifiable, Sendable {
 
 enum DashboardTab: String, CaseIterable, Identifiable {
     case overview = "总览"
-    case workloads = "负载"
+    case workloads = "进程"
     case switches = "开关"
     case cleanup = "清理"
     case settings = "设置"
@@ -350,10 +405,23 @@ enum ProcessSortMode: String, CaseIterable, Identifiable {
 }
 
 enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
-    case balanced = "经典图标"
-    case pro = "全能单行"
-    case minimal = "极简图标"
+    case balanced = "简洁"
+    case pro = "完整"
+    case minimal = "仅图标"
     var id: String { rawValue }
+
+    static func fromStored(_ raw: String?) -> MenuBarDisplayStyle {
+        switch raw {
+        case MenuBarDisplayStyle.minimal.rawValue, "极简图标":
+            return .minimal
+        case MenuBarDisplayStyle.pro.rawValue, "全能单行":
+            return .pro
+        case MenuBarDisplayStyle.balanced.rawValue, "经典图标":
+            return .balanced
+        default:
+            return .balanced
+        }
+    }
 }
 
 enum AppAppearanceMode: String, CaseIterable, Identifiable {

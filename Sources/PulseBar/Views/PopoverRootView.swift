@@ -7,57 +7,64 @@ struct PopoverRootView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let isDark = (vm.appearanceMode == .dark) || (vm.appearanceMode == .system && colorScheme == .dark)
-        let backdropColor: Color = isDark
-            ? Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.88)
-            : Color(red: 0.94, green: 0.95, blue: 0.97).opacity(0.70)
+        // CRITICAL PERF FIX: When the reused NSPopover is closed, render an empty placeholder
+        // so background metric ticks perform ZERO SwiftUI view-graph diffs.
+        if useScrollView && !vm.isPopoverOpen {
+            Color.clear
+                .frame(width: 448, height: 596)
+        } else {
+            let isDark = (vm.appearanceMode == .dark) || (vm.appearanceMode == .system && colorScheme == .dark)
+            let backdropColor: Color = isDark
+                ? Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.88)
+                : Color(red: 0.94, green: 0.95, blue: 0.97).opacity(0.70)
 
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                headerBar
-                    .padding(.horizontal, 14)
-                    .padding(.top, 13)
-                    .padding(.bottom, 9)
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    PopoverHeaderBar(vm: vm)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 13)
+                        .padding(.bottom, 9)
 
-                tabBar
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    PopoverTabBar(vm: vm)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
 
-                Divider()
-                    .opacity(0.45)
+                    Divider()
+                        .opacity(0.45)
 
-                if useScrollView {
-                    ScrollView(.vertical, showsIndicators: false) {
+                    if vm.selectedTab == .overview || !useScrollView {
                         tabContent
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            tabContent
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                        }
                     }
-                } else {
-                    tabContent
+
+                    Divider()
+                        .opacity(0.45)
+
+                    PopoverFooterBar(vm: vm)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    Spacer(minLength: 0)
+                        .padding(.vertical, 8)
                 }
 
-                Divider()
-                    .opacity(0.45)
-
-                footerBar
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                if let notice = vm.toast {
+                    ToastBanner(notice: notice)
+                        .padding(.bottom, 42)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(10)
+                }
             }
-
-            if let notice = vm.toast {
-                ToastBanner(notice: notice)
-                    .padding(.bottom, 42)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(10)
-            }
+            .frame(width: 448, height: useScrollView ? 596 : nil)
+            .frame(minHeight: 596, alignment: .top)
+            .background(backdropColor)
+            .preferredColorScheme(vm.appearanceMode.swiftUIColorScheme)
         }
-        .frame(width: 448, height: useScrollView ? 596 : nil)
-        .frame(minHeight: 596, alignment: .top)
-        .background(backdropColor)
-        .preferredColorScheme(vm.appearanceMode.swiftUIColorScheme)
     }
 
     @ViewBuilder
@@ -75,10 +82,14 @@ struct PopoverRootView: View {
             SettingsTab(vm: vm)
         }
     }
+}
 
-    // MARK: - Header
+// MARK: - Isolated Header Subview (prevents uptime / health ticks from invalidating active tabs)
 
-    private var headerBar: some View {
+private struct PopoverHeaderBar: View {
+    let vm: PulseViewModel
+
+    var body: some View {
         HStack(spacing: 9) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -99,7 +110,7 @@ struct PopoverRootView: View {
                 HStack(spacing: 6) {
                     Text("PulseBar")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
-                    StatusPill(text: "状态\(vm.overallHealth.rawValue)", color: vm.overallHealth.color)
+                    StatusPill(text: vm.overallHealth.overallLabel, color: vm.overallHealth.color)
                 }
                 Text("\(vm.hardware.chipName) · 已运行 \(Formatters.uptime(vm.uptime))")
                     .font(.system(size: 10.5))
@@ -149,10 +160,14 @@ struct PopoverRootView: View {
             .keyboardShortcut("r", modifiers: .command)
         }
     }
+}
 
-    // MARK: - Liquid Glass Segmented Tab Bar
+// MARK: - Isolated Segmented Tab Bar
 
-    private var tabBar: some View {
+private struct PopoverTabBar: View {
+    let vm: PulseViewModel
+
+    var body: some View {
         HStack(spacing: 3) {
             ForEach(DashboardTab.allCases) { tab in
                 let isSelected = vm.selectedTab == tab
@@ -211,19 +226,30 @@ struct PopoverRootView: View {
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6)
         )
     }
+}
 
-    // MARK: - Footer
+// MARK: - Isolated Footer Subview (prevents selfFootprint ticks from invalidating active tabs)
 
-    private var footerBar: some View {
+private struct PopoverFooterBar: View {
+    let vm: PulseViewModel
+
+    var body: some View {
         HStack {
             HStack(spacing: 5) {
                 Image(systemName: "leaf")
                     .font(.system(size: 10))
                     .foregroundStyle(.green)
-                Text(String(format: "自身占用 %.1f%% CPU · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                if vm.showProMetrics {
+                    Text(String(format: "CPU %.1f%% · %@", vm.selfFootprint.cpuPercent, Formatters.bytes(vm.selfFootprint.memoryBytes)))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    Text("轻量运行 · \(Formatters.bytes(vm.selfFootprint.memoryBytes))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
             }
 
             Spacer()

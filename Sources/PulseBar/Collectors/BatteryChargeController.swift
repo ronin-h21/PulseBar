@@ -2,9 +2,185 @@ import Foundation
 import IOKit
 import AppKit
 import Observation
+import ObjectiveC
+import Darwin
+import notify
 import os.log
 
-// MARK: - Low-Level AppleSMC Charge Control (Invoked via `PulseBar --smc-charge <allow|inhibit|status>`)
+// MARK: - Battery Charge Control Backend Tier
+
+enum BatteryChargeBackend: String {
+    case powerUI
+    case legacySMC
+    case unsupported
+}
+
+// MARK: - Tier 1: Native PowerUI MCL Client (macOS 26.4+ / 27.x, M1–M5, Zero Sudo)
+
+private final class PowerUIChargeClient: @unchecked Sendable {
+    private typealias AllocFn = @convention(c) (AnyObject, Selector) -> UnsafeMutableRawPointer?
+    private typealias InitWithNameFn = @convention(c) (UnsafeMutableRawPointer, Selector, NSString) -> Unmanaged<AnyObject>?
+    private typealias BoolNoArgFn = @convention(c) (AnyObject, Selector) -> Bool
+    private typealias ArrayErrFn = @convention(c) (AnyObject, Selector, AutoreleasingUnsafeMutablePointer<NSError?>?) -> Unmanaged<NSArray>?
+    private typealias UInt64ErrFn = @convention(c) (AnyObject, Selector, AutoreleasingUnsafeMutablePointer<NSError?>?) -> UInt64
+    private typealias UInt8ErrFn = @convention(c) (AnyObject, Selector, AutoreleasingUnsafeMutablePointer<NSError?>?) -> UInt8
+    private typealias BoolErrFn = @convention(c) (AnyObject, Selector, AutoreleasingUnsafeMutablePointer<NSError?>?) -> Bool
+    private typealias SetLimitErrFn = @convention(c) (AnyObject, Selector, UInt8, AutoreleasingUnsafeMutablePointer<NSError?>?) -> Bool
+
+    private static let frameworkPath = "/System/Library/PrivateFrameworks/PowerUI.framework/Versions/A/PowerUI"
+    private static let calibrationNotifyName = "com.apple.system.powersources.chargingtofulloverride"
+
+    private let client: AnyObject
+    private let cls: AnyClass
+    private let queue = DispatchQueue(label: "com.pulsebar.powerui", qos: .userInitiated)
+    private var calibrationToken: Int32 = 0
+    private var hasCalibrationToken: Bool = false
+
+    private init?(client: AnyObject, cls: AnyClass) {
+        self.client = client
+        self.cls = cls
+
+        var token: Int32 = 0
+        if notify_register_check(Self.calibrationNotifyName, &token) == NOTIFY_STATUS_OK {
+            self.calibrationToken = token
+            self.hasCalibrationToken = true
+        }
+    }
+
+    deinit {
+        if hasCalibrationToken {
+            _ = notify_cancel(calibrationToken)
+        }
+    }
+
+    static func loadIfSupported() -> PowerUIChargeClient? {
+        // Keep PowerUI loaded for the process lifetime (never dlclose ObjC frameworks)
+        guard dlopen(frameworkPath, RTLD_NOW) != nil else { return nil }
+        guard let cls = NSClassFromString("PowerUISmartChargeClient") as? NSObject.Type else { return nil }
+
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithClientName:")
+        let supportedSel = NSSelectorFromString("isMCLSupported")
+
+        guard class_respondsToSelector(cls, initSel),
+              class_respondsToSelector(cls, supportedSel),
+              let metaCls = object_getClass(cls),
+              let allocImp = class_getMethodImplementation(metaCls, allocSel),
+              let initImp = class_getMethodImplementation(cls, initSel),
+              let supImp = class_getMethodImplementation(cls, supportedSel) else {
+            return nil
+        }
+
+        let allocFn = unsafeBitCast(allocImp, to: AllocFn.self)
+        let initFn = unsafeBitCast(initImp, to: InitWithNameFn.self)
+        guard let rawObj = allocFn(cls, allocSel),
+              let clientObj = initFn(rawObj, initSel, "PulseBar" as NSString)?.takeRetainedValue() else {
+            return nil
+        }
+
+        let isSupported = unsafeBitCast(supImp, to: BoolNoArgFn.self)(clientObj, supportedSel)
+        guard isSupported else { return nil }
+
+        return PowerUIChargeClient(client: clientObj, cls: cls)
+    }
+
+    func availableLimits() -> [Int] {
+        queue.sync {
+            let sel = NSSelectorFromString("availableChargeLimitsWithError:")
+            guard class_respondsToSelector(cls, sel),
+                  let imp = class_getMethodImplementation(cls, sel) else {
+                return [80, 85, 90]
+            }
+            var err: NSError? = nil
+            let fn = unsafeBitCast(imp, to: ArrayErrFn.self)
+            guard let arr = fn(client, sel, &err)?.takeUnretainedValue() else {
+                return [80, 85, 90]
+            }
+            let nums = arr.compactMap { ($0 as? NSNumber)?.intValue }
+            let filtered = nums.filter { $0 >= 75 && $0 <= 95 }.sorted()
+            return filtered.isEmpty ? [80, 85, 90] : filtered
+        }
+    }
+
+    func readStatus() -> (enabledState: UInt64, limit: Int, errorMessage: String?) {
+        queue.sync {
+            var enabledState: UInt64 = 0
+            var limit: Int = 80
+            var errMsg: String? = nil
+
+            let enSel = NSSelectorFromString("isMCLCurrentlyEnabled:")
+            if class_respondsToSelector(cls, enSel),
+               let imp = class_getMethodImplementation(cls, enSel) {
+                var err: NSError? = nil
+                enabledState = unsafeBitCast(imp, to: UInt64ErrFn.self)(client, enSel, &err)
+                if let err { errMsg = err.localizedDescription }
+            }
+
+            let limSel = NSSelectorFromString("getMCLLimitWithError:")
+            if class_respondsToSelector(cls, limSel),
+               let imp = class_getMethodImplementation(cls, limSel) {
+                var err: NSError? = nil
+                let rawLimit = unsafeBitCast(imp, to: UInt8ErrFn.self)(client, limSel, &err)
+                if rawLimit >= 50 && rawLimit <= 100 {
+                    limit = Int(rawLimit)
+                }
+                if let err, errMsg == nil { errMsg = err.localizedDescription }
+            }
+
+            return (enabledState, limit, errMsg)
+        }
+    }
+
+    func setEnabled(_ enabled: Bool, limit: Int) -> (ok: Bool, note: String) {
+        queue.sync {
+            if enabled {
+                let enableSel = NSSelectorFromString("enableMCL:")
+                let setLimitSel = NSSelectorFromString("setMCLLimit:error:")
+                guard class_respondsToSelector(cls, enableSel),
+                      class_respondsToSelector(cls, setLimitSel),
+                      let enableImp = class_getMethodImplementation(cls, enableSel),
+                      let setLimitImp = class_getMethodImplementation(cls, setLimitSel) else {
+                    return (false, "PowerUI selectors unavailable")
+                }
+
+                var enErr: NSError? = nil
+                let enOK = unsafeBitCast(enableImp, to: BoolErrFn.self)(client, enableSel, &enErr)
+
+                let clamped = UInt8(min(100, max(80, limit)))
+                var limErr: NSError? = nil
+                let limOK = unsafeBitCast(setLimitImp, to: SetLimitErrFn.self)(client, setLimitSel, clamped, &limErr)
+
+                if enOK && limOK && enErr == nil && limErr == nil {
+                    return (true, "PowerUI:MCL(enabled=1,limit=\(clamped))")
+                }
+                let msg = limErr?.localizedDescription ?? enErr?.localizedDescription ?? "en=\(enOK),lim=\(limOK)"
+                return (limOK && enOK, "PowerUI:err(\(msg))")
+            } else {
+                let disableSel = NSSelectorFromString("disableMCL:")
+                guard class_respondsToSelector(cls, disableSel),
+                      let disableImp = class_getMethodImplementation(cls, disableSel) else {
+                    return (false, "PowerUI disableMCL unavailable")
+                }
+
+                var err: NSError? = nil
+                let ok = unsafeBitCast(disableImp, to: BoolErrFn.self)(client, disableSel, &err)
+                if ok && err == nil {
+                    return (true, "PowerUI:MCL(enabled=0)")
+                }
+                return (ok, "PowerUI:err(\(err?.localizedDescription ?? "disable failed"))")
+            }
+        }
+    }
+
+    func isSystemCalibrating() -> Bool {
+        guard hasCalibrationToken else { return false }
+        var state: UInt64 = 0
+        guard notify_get_state(calibrationToken, &state) == NOTIFY_STATUS_OK else { return false }
+        return state != 0
+    }
+}
+
+// MARK: - Tier 2: Low-Level AppleSMC Charge Control (Invoked via `PulseBar --smc-charge <allow|inhibit|status>`)
 
 enum SMCChargeCLI {
     // Exact 80-byte C ABI layout matching AppleSMC's SMCKeyData_t
@@ -64,12 +240,6 @@ enum SMCChargeCLI {
                 print("CH0B:\(inhibited ? "inhibited" : "allowed")")
                 return 0
             }
-            if let info = keyInfo(conn: conn, key: "CH0I"), info.dataSize >= 1 {
-                let raw = readBytes(conn: conn, key: "CH0I", size: info.dataSize) ?? []
-                let inhibited = (raw.first ?? 0) != 0
-                print("CH0I:\(inhibited ? "inhibited" : "allowed")")
-                return 0
-            }
             if let info = keyInfo(conn: conn, key: "BCLM"), info.dataSize >= 1 {
                 let raw = readBytes(conn: conn, key: "BCLM", size: info.dataSize) ?? []
                 print("BCLM:\(raw.first ?? 100)")
@@ -84,7 +254,7 @@ enum SMCChargeCLI {
     }
 
     private static func applyCharging(conn: io_connect_t, inhibit: Bool) -> Bool {
-        // 1. Apple Silicon macOS 26/27+ (Tahoe / M1-M5): CHTE (4-byte ui32)
+        // 1. Apple Silicon macOS 15.7 / 26.0–26.6: CHTE (4-byte ui32)
         if let info = keyInfo(conn: conn, key: "CHTE"), info.dataSize == 4 {
             let payload: [UInt8] = inhibit ? [0x01, 0x00, 0x00, 0x00] : [0x00, 0x00, 0x00, 0x00]
             if writeBytes(conn: conn, key: "CHTE", bytes: payload) {
@@ -93,7 +263,7 @@ enum SMCChargeCLI {
             }
         }
 
-        // 2. Apple Silicon hardware 80% mode (M3/M4/M5): CHWA (1-byte flag)
+        // 2. Apple Silicon hardware 80% mode: CHWA (1-byte flag)
         if let info = keyInfo(conn: conn, key: "CHWA"), info.dataSize == 1 {
             if writeBytes(conn: conn, key: "CHWA", bytes: [inhibit ? 0x01 : 0x00]) {
                 print("OK:CHWA:\(inhibit ? "inhibited" : "allowed")")
@@ -118,7 +288,7 @@ enum SMCChargeCLI {
             return true
         }
 
-        // 3. Intel Mac fallback: BCLM (1-byte percentage)
+        // 4. Intel Mac fallback: BCLM (1-byte percentage)
         if let info = keyInfo(conn: conn, key: "BCLM"), info.dataSize == 1 {
             let pct: UInt8 = inhibit ? 80 : 100
             if writeBytes(conn: conn, key: "BCLM", bytes: [pct]) {
@@ -176,7 +346,7 @@ enum SMCChargeCLI {
     }
 }
 
-// MARK: - Zero-Daemon Battery Charge Limit Controller
+// MARK: - 3-Tier Zero-Daemon Battery Charge Limit Controller
 
 @Observable
 @MainActor
@@ -185,9 +355,37 @@ final class BatteryChargeController {
     private static let sudoersPath = "/etc/sudoers.d/pulsebar-battery"
     nonisolated private static let installedExecPath = "/Applications/PulseBar.app/Contents/MacOS/PulseBar"
 
+    private(set) var backend: BatteryChargeBackend = .unsupported
+    private(set) var availableLimits: [Int] = [80, 85, 90]
+    private(set) var isSystemCalibrating: Bool = false
+
+    var usesNativePowerUI: Bool { backend == .powerUI }
+
     var isEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: "PulseBar.batteryLimitEnabled")
+            guard !isSyncingFromSystem else { return }
+
+            if backend == .powerUI {
+                if !isEnabled {
+                    syncFromSystem { self.isTopUpActive = false }
+                    isChargingInhibited = false
+                    applyPowerUIDecision(enabled: false, limit: chargeLimit)
+                } else {
+                    if !availableLimits.contains(chargeLimit) {
+                        let fallback = availableLimits.first ?? 80
+                        syncFromSystem {
+                            self.chargeLimit = fallback
+                            UserDefaults.standard.set(fallback, forKey: "PulseBar.batteryChargeLimit")
+                        }
+                    }
+                    if !isTopUpActive {
+                        applyPowerUIDecision(enabled: true, limit: chargeLimit)
+                    }
+                }
+                return
+            }
+
             if !isEnabled {
                 isTopUpActive = false
                 if isAuthorized {
@@ -203,23 +401,45 @@ final class BatteryChargeController {
     var chargeLimit: Int {
         didSet {
             UserDefaults.standard.set(chargeLimit, forKey: "PulseBar.batteryChargeLimit")
+            guard !isSyncingFromSystem else { return }
+
+            if backend == .powerUI {
+                if isEnabled && !isTopUpActive {
+                    applyPowerUIDecision(enabled: true, limit: chargeLimit)
+                }
+                return
+            }
+
             lastAppliedInhibit = nil
             evaluate(thermal: lastThermal)
         }
     }
 
-    /// Sailing Mode delta (3% / 5% / 8%): holds off recharging until battery drops below (limit - delta)
+    /// Sailing Mode delta (3% / 5% / 8%): holds off recharging until battery drops below (limit - delta) (Legacy SMC only)
     var sailingDelta: Int {
         didSet {
             UserDefaults.standard.set(sailingDelta, forKey: "PulseBar.batterySailingDelta")
+            guard !isSyncingFromSystem, backend == .legacySMC else { return }
             lastAppliedInhibit = nil
             evaluate(thermal: lastThermal)
         }
     }
 
-    /// One-click Top Up to 100% (auto-resets when battery reaches 100% or AC is unplugged)
+    /// One-click Top Up to 100% (auto-resets when battery reaches 99–100% or AC is unplugged)
     var isTopUpActive: Bool = false {
         didSet {
+            guard !isSyncingFromSystem else { return }
+
+            if backend == .powerUI {
+                if isTopUpActive {
+                    isChargingInhibited = false
+                    applyPowerUIDecision(enabled: false, limit: chargeLimit)
+                } else if isEnabled {
+                    applyPowerUIDecision(enabled: true, limit: chargeLimit)
+                }
+                return
+            }
+
             lastAppliedInhibit = nil
             evaluate(thermal: lastThermal)
         }
@@ -235,17 +455,54 @@ final class BatteryChargeController {
 
     var onToast: ((_ message: String, _ icon: String, _ isError: Bool) -> Void)? = nil
 
+    private var powerUIClient: PowerUIChargeClient? = nil
+    private var isSyncingFromSystem: Bool = false
+    private var lastUserMutationAt: Date = .distantPast
+    private var lastPowerUISyncAt: Date = .distantPast
     private var lastAppliedInhibit: Bool? = nil
     private var nextRetryAt: Date = .distantPast
     private var lastThermal = ThermalAndPowerMetrics()
 
     init() {
         let savedLimit = UserDefaults.standard.integer(forKey: "PulseBar.batteryChargeLimit")
-        self.chargeLimit = [75, 80, 85, 90].contains(savedLimit) ? savedLimit : 80
+        self.chargeLimit = [75, 80, 85, 90, 95].contains(savedLimit) ? savedLimit : 80
         let savedDelta = UserDefaults.standard.integer(forKey: "PulseBar.batterySailingDelta")
         self.sailingDelta = [3, 5, 8].contains(savedDelta) ? savedDelta : 5
         self.isEnabled = UserDefaults.standard.bool(forKey: "PulseBar.batteryLimitEnabled")
-        refreshAuthorizationState()
+
+        if let client = PowerUIChargeClient.loadIfSupported() {
+            // Tier 1: Native macOS PowerUI MCL (zero sudo, firmware-enforced across sleep/quit)
+            self.powerUIClient = client
+            self.backend = .powerUI
+            self.isAuthorized = true
+            self.isHardwareUnsupported = false
+            self.activeSMCKey = "PowerUI"
+            self.availableLimits = client.availableLimits()
+            self.isSystemCalibrating = client.isSystemCalibrating()
+
+            let status = client.readStatus()
+            syncFromSystem {
+                self.isEnabled = (status.enabledState == 1)
+                if self.availableLimits.contains(status.limit) {
+                    self.chargeLimit = status.limit
+                } else if !self.availableLimits.contains(self.chargeLimit) {
+                    self.chargeLimit = self.availableLimits.first ?? 80
+                }
+                UserDefaults.standard.set(self.isEnabled, forKey: "PulseBar.batteryLimitEnabled")
+                UserDefaults.standard.set(self.chargeLimit, forKey: "PulseBar.batteryChargeLimit")
+            }
+            self.lastPowerUISyncAt = Date()
+            self.lastSMCProbeNote = status.errorMessage ?? "PowerUI:MCL(enabled=\(status.enabledState),limit=\(status.limit))"
+            checkConflictingApps()
+        } else {
+            // Tier 2: Legacy AppleSMC (or transitions to Tier 3 unsupported on probe)
+            self.backend = .legacySMC
+            self.availableLimits = [75, 80, 85, 90]
+            if ![75, 80, 85, 90].contains(self.chargeLimit) {
+                syncFromSystem { self.chargeLimit = 80 }
+            }
+            refreshAuthorizationState()
+        }
     }
 
     var isInstalledInApplications: Bool {
@@ -253,11 +510,13 @@ final class BatteryChargeController {
     }
 
     var statusLabel: String {
-        if isHardwareUnsupported { return "系统原生接管" }
+        if isHardwareUnsupported || backend == .unsupported { return "系统原生接管" }
+        if isSystemCalibrating { return "系统例行校准充满中" }
         if !isEnabled { return "未开启" }
         if !isAuthorized { return "需授权" }
         if isTopUpActive { return "临时充满中" }
         if isChargingInhibited { return "保护中 · \(chargeLimit)%" }
+        if backend == .powerUI { return "原生保护 · 上限 \(chargeLimit)%" }
         return "充电中 · 上限 \(chargeLimit)%"
     }
 
@@ -268,8 +527,17 @@ final class BatteryChargeController {
     }
 
     func refreshAuthorizationState() {
-        isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath) && isInstalledInApplications
         checkConflictingApps()
+
+        if backend == .powerUI {
+            isAuthorized = true
+            isHardwareUnsupported = false
+            activeSMCKey = "PowerUI"
+            syncPowerUIStateAsync(force: true)
+            return
+        }
+
+        isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath) && isInstalledInApplications
         if isAuthorized && activeSMCKey.isEmpty && !isHardwareUnsupported {
             Task.detached(priority: .utility) {
                 let res = Self.runSudoSMCOutput(action: "status")
@@ -278,9 +546,11 @@ final class BatteryChargeController {
                     self.lastSMCProbeNote = res.output.isEmpty ? "exit=\(res.exitCode)" : res.output
                     if res.exitCode == 4 || key == "UNSUPPORTED" {
                         self.isHardwareUnsupported = true
+                        self.backend = .unsupported
                     } else if res.ok && !key.isEmpty {
                         self.activeSMCKey = key
                         self.isHardwareUnsupported = false
+                        self.backend = .legacySMC
                     }
                 }
             }
@@ -306,6 +576,20 @@ final class BatteryChargeController {
             isTopUpActive = false
         }
 
+        if backend == .powerUI {
+            if let client = powerUIClient {
+                isSystemCalibrating = client.isSystemCalibrating()
+            }
+            isChargingInhibited = isEnabled && !isTopUpActive && !isSystemCalibrating
+                && thermal.externalConnected && thermal.batteryPercent >= chargeLimit && !thermal.isCharging
+
+            // Periodically reconcile with System Settings -> Battery (every 30s, never clobbering recent user edits)
+            if Date().timeIntervalSince(lastPowerUISyncAt) >= 30 {
+                syncPowerUIStateAsync(force: false)
+            }
+            return
+        }
+
         guard isEnabled, isAuthorized, !isHardwareUnsupported else { return }
         if Date() < nextRetryAt { return }
 
@@ -324,15 +608,22 @@ final class BatteryChargeController {
         applySMCDecision(inhibit: shouldInhibit, force: false)
     }
 
-    /// Always restore default charging on app quit so the Mac is never left unable to charge.
+    /// Restore default charging on app quit for legacy SMC only.
+    /// Native PowerUI MCL is firmware-managed and safely protects the battery even after quit.
     func restoreChargingOnQuit() {
+        guard backend == .legacySMC else { return }
         guard isAuthorized, (isChargingInhibited || isEnabled) else { return }
         _ = runSudoSMC(action: "allow")
     }
 
-    // MARK: - One-Time Sudoers Authorization (Zero Resident Root Daemon)
+    // MARK: - One-Time Sudoers Authorization (Tier 2 Legacy SMC Only)
 
     func requestAuthorization() {
+        if backend == .powerUI {
+            isAuthorized = true
+            isEnabled = true
+            return
+        }
         guard isInstalledInApplications else {
             onToast?("请先将 PulseBar.app 移入「应用程序」文件夹后再授权", "folder.badge.exclamationmark", true)
             return
@@ -378,6 +669,11 @@ final class BatteryChargeController {
     }
 
     func revokeAuthorization() {
+        if backend == .powerUI {
+            isEnabled = false
+            onToast?("已关闭电池充电上限保护", "checkmark.circle.fill", false)
+            return
+        }
         if isAuthorized {
             _ = runSudoSMC(action: "allow")
         }
@@ -402,7 +698,16 @@ final class BatteryChargeController {
     }
 
     func toggleTopUp() {
-        if !isEnabled { isEnabled = true }
+        if !isEnabled {
+            if backend == .powerUI {
+                syncFromSystem {
+                    self.isEnabled = true
+                    UserDefaults.standard.set(true, forKey: "PulseBar.batteryLimitEnabled")
+                }
+            } else {
+                isEnabled = true
+            }
+        }
         isTopUpActive.toggle()
         onToast?(
             isTopUpActive ? "已开启临时充满 100%，充满或拔电后自动恢复 \(chargeLimit)% 上限" : "已恢复 \(chargeLimit)% 充电上限保护",
@@ -411,10 +716,65 @@ final class BatteryChargeController {
         )
     }
 
-    // MARK: - Helper Execution
+    // MARK: - Tier 1 PowerUI Helpers
+
+    private func syncFromSystem(_ body: () -> Void) {
+        isSyncingFromSystem = true
+        defer { isSyncingFromSystem = false }
+        body()
+    }
+
+    private func applyPowerUIDecision(enabled: Bool, limit: Int) {
+        guard let client = powerUIClient else { return }
+        lastUserMutationAt = Date()
+
+        Task.detached(priority: .userInitiated) {
+            let res = client.setEnabled(enabled, limit: limit)
+            await MainActor.run {
+                self.lastSMCProbeNote = res.note
+                self.lastPowerUISyncAt = Date()
+                if res.ok {
+                    Self.logger.info("PowerUI MCL updated -> enabled=\(enabled) limit=\(limit)")
+                } else {
+                    Self.logger.error("PowerUI MCL update failed: \(res.note)")
+                    self.onToast?("系统充电上限设置未生效，请在系统设置中确认", "exclamationmark.triangle.fill", true)
+                }
+            }
+        }
+    }
+
+    private func syncPowerUIStateAsync(force: Bool) {
+        guard let client = powerUIClient else { return }
+        // Give powerd a 6-second settling window after user clicks
+        if !force && Date().timeIntervalSince(lastUserMutationAt) < 6.0 { return }
+        if force && Date().timeIntervalSince(lastUserMutationAt) < 2.5 { return }
+        lastPowerUISyncAt = Date()
+
+        Task.detached(priority: .utility) {
+            let status = client.readStatus()
+            let calibrating = client.isSystemCalibrating()
+            await MainActor.run {
+                if Date().timeIntervalSince(self.lastUserMutationAt) < 5.0 { return }
+                self.isSystemCalibrating = calibrating
+                self.lastSMCProbeNote = status.errorMessage ?? "PowerUI:MCL(enabled=\(status.enabledState),limit=\(status.limit))"
+                self.syncFromSystem {
+                    if !self.isTopUpActive {
+                        self.isEnabled = (status.enabledState == 1)
+                        UserDefaults.standard.set(self.isEnabled, forKey: "PulseBar.batteryLimitEnabled")
+                    }
+                    if self.availableLimits.contains(status.limit) {
+                        self.chargeLimit = status.limit
+                        UserDefaults.standard.set(self.chargeLimit, forKey: "PulseBar.batteryChargeLimit")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tier 2 Legacy SMC Helper Execution
 
     private func applySMCDecision(inhibit: Bool, force: Bool) {
-        if isHardwareUnsupported { return }
+        if isHardwareUnsupported || backend != .legacySMC { return }
         if !force, lastAppliedInhibit == inhibit { return }
         if !force, Date() < nextRetryAt { return }
         lastAppliedInhibit = inhibit
@@ -437,6 +797,7 @@ final class BatteryChargeController {
                     if res.exitCode == 4 || res.output.contains("No writable AppleSMC") || res.output.contains("UNSUPPORTED") {
                         // Hardware/macOS locked SMC charging keys — stop spawning sudo immediately (0% CPU!)
                         self.isHardwareUnsupported = true
+                        self.backend = .unsupported
                     } else {
                         // Transient failure backoff: never tight-loop sudo
                         self.nextRetryAt = Date().addingTimeInterval(60)
@@ -461,9 +822,21 @@ final class BatteryChargeController {
         proc.standardError = errPipe
         do {
             try proc.run()
+            var outData = Data()
+            var errData = Data()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outData = pipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
             proc.waitUntilExit()
-            let outData = pipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.wait()
             let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let combined = outStr.isEmpty ? errStr : outStr

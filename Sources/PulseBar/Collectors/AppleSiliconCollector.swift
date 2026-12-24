@@ -13,6 +13,18 @@ final class AppleSiliconCollector {
     private typealias CopyEventFn = @convention(c) (UnsafeRawPointer, Int64, Int32, Int64) -> UnsafeMutableRawPointer?
     private typealias GetFloatValueFn = @convention(c) (UnsafeRawPointer, UInt32) -> Double
 
+    private enum ThermalSensorKind {
+        case die
+        case battery
+        case other
+    }
+
+    private struct CachedThermalSensor {
+        let service: UnsafeRawPointer
+        let productName: String
+        let kind: ThermalSensorKind
+    }
+
     private var ioKitHandle: UnsafeMutableRawPointer?
     private var hidCreateClient: CreateClientFn?
     private var hidSetMatching: SetMatchingFn?
@@ -20,6 +32,13 @@ final class AppleSiliconCollector {
     private var hidCopyProperty: CopyPropertyFn?
     private var hidCopyEvent: CopyEventFn?
     private var hidGetFloatValue: GetFloatValueFn?
+
+    // Cached HID client & filtered thermal sensor list (eliminates per-tick client creation & nand/tdev IPC)
+    private let hidLock = NSLock()
+    private var hidClient: UnsafeMutableRawPointer?
+    private var hidServicesArray: CFArray?
+    private var cachedThermalSensors: [CachedThermalSensor] = []
+    private var hidCacheInitialized = false
 
     private var smcConnection: io_connect_t = 0
     private var smcOpened = false
@@ -30,6 +49,15 @@ final class AppleSiliconCollector {
     }
 
     deinit {
+        hidLock.lock()
+        cachedThermalSensors.removeAll()
+        hidServicesArray = nil
+        if let client = hidClient {
+            Unmanaged<AnyObject>.fromOpaque(client).release()
+            hidClient = nil
+        }
+        hidLock.unlock()
+
         if smcOpened {
             IOServiceClose(smcConnection)
         }
@@ -89,6 +117,13 @@ final class AppleSiliconCollector {
 
     // MARK: - Thermal + Battery + Fan + Power
 
+    /// Ultra-lightweight battery-only reader (only reads AppleSmartBattery, zero HID / SMC calls).
+    func readSmartBatteryOnly() -> ThermalAndPowerMetrics {
+        var metrics = ThermalAndPowerMetrics()
+        readSmartBattery(into: &metrics)
+        return metrics
+    }
+
     func readThermalAndPower() -> ThermalAndPowerMetrics {
         var metrics = ThermalAndPowerMetrics()
 
@@ -139,7 +174,10 @@ final class AppleSiliconCollector {
         }
     }
 
-    private func readHIDTemperatures(into metrics: inout ThermalAndPowerMetrics) {
+    private func initializeHIDCacheLocked() {
+        guard !hidCacheInitialized else { return }
+        hidCacheInitialized = true
+
         guard let create = hidCreateClient,
               let setMatching = hidSetMatching,
               let copyServices = hidCopyServices,
@@ -149,7 +187,6 @@ final class AppleSiliconCollector {
               let client = create(kCFAllocatorDefault) else {
             return
         }
-        defer { Unmanaged<AnyObject>.fromOpaque(client).release() }
 
         let matching: [String: Any] = [
             "PrimaryUsagePage": 0xFF00,
@@ -157,29 +194,84 @@ final class AppleSiliconCollector {
         ]
         setMatching(client, matching as CFDictionary)
 
-        guard let servicesArray = copyServices(client)?.takeRetainedValue() else { return }
+        guard let servicesArray = copyServices(client)?.takeRetainedValue() else {
+            Unmanaged<AnyObject>.fromOpaque(client).release()
+            return
+        }
+
+        hidClient = client
+        hidServicesArray = servicesArray
+
         let count = CFArrayGetCount(servicesArray)
+        var dieSensors: [CachedThermalSensor] = []
+        var batterySensors: [CachedThermalSensor] = []
+        var otherSensors: [CachedThermalSensor] = []
+        var hasLiveDieTemp = false
+
+        for idx in 0..<count {
+            guard let svc = CFArrayGetValueAtIndex(servicesArray, idx) else { continue }
+            let name = (copyProp(svc, "Product" as CFString)?.takeRetainedValue() as? String) ?? ""
+            let lower = name.lowercased()
+
+            // Skip noisy/non-SoC storage & board sensors once at discovery time
+            if lower.contains("nand") || lower.contains("tdev") {
+                continue
+            }
+
+            if lower.contains("battery") || lower.contains("gas gauge") {
+                batterySensors.append(CachedThermalSensor(service: svc, productName: name, kind: .battery))
+            } else if lower.contains("tdie") || lower.contains("tp") {
+                dieSensors.append(CachedThermalSensor(service: svc, productName: name, kind: .die))
+                if !hasLiveDieTemp, let evt = copyEvent(svc, 15, 0, 0) {
+                    let temp = getFloat(evt, 15 << 16)
+                    Unmanaged<AnyObject>.fromOpaque(evt).release()
+                    if temp > 15.0 && temp < 120.0 {
+                        hasLiveDieTemp = true
+                    }
+                }
+            } else {
+                otherSensors.append(CachedThermalSensor(service: svc, productName: name, kind: .other))
+            }
+        }
+
+        // If die sensors are live, skip querying fallback `other` sensors on every tick
+        if hasLiveDieTemp {
+            cachedThermalSensors = dieSensors + batterySensors
+        } else {
+            cachedThermalSensors = dieSensors + otherSensors + batterySensors
+        }
+    }
+
+    private func readHIDTemperatures(into metrics: inout ThermalAndPowerMetrics) {
+        guard let copyEvent = hidCopyEvent,
+              let getFloat = hidGetFloatValue else {
+            return
+        }
+
+        hidLock.lock()
+        defer { hidLock.unlock() }
+
+        initializeHIDCacheLocked()
+        guard !cachedThermalSensors.isEmpty else { return }
 
         var dieTemps: [Double] = []
         var allSoCTemps: [Double] = []
         var batteryTemps: [Double] = []
 
-        for idx in 0..<count {
-            guard let svc = CFArrayGetValueAtIndex(servicesArray, idx) else { continue }
-            let name = (copyProp(svc, "Product" as CFString)?.takeRetainedValue() as? String) ?? ""
-            guard let evt = copyEvent(svc, 15, 0, 0) else { continue } // kIOHIDEventTypeTemperature = 15
+        for sensor in cachedThermalSensors {
+            guard let evt = copyEvent(sensor.service, 15, 0, 0) else { continue } // kIOHIDEventTypeTemperature = 15
             let temp = getFloat(evt, 15 << 16)
             Unmanaged<AnyObject>.fromOpaque(evt).release()
 
             guard temp > 15.0 && temp < 120.0 else { continue }
 
-            let lower = name.lowercased()
-            if lower.contains("battery") || lower.contains("gas gauge") {
+            switch sensor.kind {
+            case .battery:
                 batteryTemps.append(temp)
-            } else if lower.contains("tdie") || lower.contains("tp") {
+            case .die:
                 dieTemps.append(temp)
                 allSoCTemps.append(temp)
-            } else if !lower.contains("nand") && !lower.contains("tdev") {
+            case .other:
                 allSoCTemps.append(temp)
             }
         }
