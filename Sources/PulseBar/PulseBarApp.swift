@@ -550,10 +550,10 @@ private enum PreviewDumper {
             DockerContainerEntry(id: "4", name: "searxng", image: "searxng", status: "Up 2 days", isRunning: true)
         ]
         vm.cleanupTargets = [
-            CleanupTarget(id: "trash", title: "系统废纸篓", subtitle: "受 macOS 隐私保护，授权完全磁盘访问后可扫描与清空", icon: "trash", paths: [], sizeBytes: 0, category: .trash, requiresFullDiskAccess: true),
             CleanupTarget(id: "app_caches", title: "第三方应用缓存", subtitle: "跳过 Apple 系统缓存，安全清理应用临时缓存", icon: "internaldrive", paths: [], sizeBytes: 1_240_000_000, category: .cache),
             CleanupTarget(id: "dev_caches", title: "开发与包管理缓存", subtitle: "Homebrew / pip / npm / SwiftPM / DerivedData", icon: "hammer", paths: [], sizeBytes: 2_890_000_000, category: .devCache),
-            CleanupTarget(id: "user_logs", title: "应用与服务日志", subtitle: "清理 ~/Library/Logs 中的应用与后台累积日志", icon: "doc.text", paths: [], sizeBytes: 48_000_000, category: .log)
+            CleanupTarget(id: "user_logs", title: "应用与服务日志", subtitle: "清理 ~/Library/Logs 中的应用与后台累积日志", icon: "doc.text", paths: [], sizeBytes: 48_000_000, category: .log),
+            CleanupTarget(id: "trash", title: "系统废纸篓", subtitle: "点右侧在访达快速清空，或授权后直接扫描大小", icon: "trash", paths: [], sizeBytes: 0, category: .trash, requiresFullDiskAccess: true)
         ]
         vm.launchItems = [
             BackgroundLaunchItem(label: "com.tencent.LemonDaemon", displayName: "腾讯柠檬清理 (LemonDaemon)", plistPath: "/Library/LaunchDaemons/com.tencent.Lemon.plist", scope: .globalDaemon, status: .running, isThirdParty: true, isLikelyRedundant: true, note: "常驻后台/清理守护进程，不常用建议禁用"),
@@ -614,6 +614,7 @@ private enum PreviewDumper {
         let savedClipboardRetention = defaults.object(forKey: "PulseBar.clipboardGuard.retention")
         vm.clipboardGuard.isEnabled = true
         vm.clipboardGuard.retention = .min15
+        vm.privilegedHelper.applyPreviewState(isAuthorized: true)
         vm.clamshellSleep.applyPreviewState(
             isEnabled: true,
             mode: .acOnly,
@@ -714,8 +715,8 @@ private enum PreviewDumper {
             freedBytes: 3_240_000_000,
             dnsFlushed: true,
             heavyApps: [
-                ProcessEntry(id: 88342, name: "UTM", path: "/Applications/UTM.app", cpuPercent: 14.6, rssBytes: 6_215_568_000, isProtected: false),
-                ProcessEntry(id: 3998, name: "Docker", path: "/Applications/Docker.app", cpuPercent: 3.9, rssBytes: 4_768_768_000, isProtected: false)
+                ProcessEntry(id: 88342, name: "Google Chrome", path: "/Applications/Google Chrome.app", cpuPercent: 14.6, rssBytes: 4_820_000_000, isProtected: false),
+                ProcessEntry(id: 3998, name: "Slack", path: "/Applications/Slack.app", cpuPercent: 3.9, rssBytes: 2_310_000_000, isProtected: false)
             ],
             ollamaModels: vm.ollamaModels
         )
@@ -931,6 +932,83 @@ private enum PreviewDumper {
             }
         }
         vm.updater.state = .idle
+
+        // v2.6.0 Previews: Unified Auth Settings (auth/unauth, Dark/Light), Cleanup Caches & Startup (auth/unauth, Dark/Light), Switches Enabled Dark
+        vm.showProMetrics = false
+        vm.updater.state = .idle
+
+        for (authLabel, isAuth) in [("auth", true), ("unauth", false)] {
+            vm.privilegedHelper.applyPreviewState(isAuthorized: isAuth)
+
+            vm.selectedTab = .settings
+            vm.appearanceMode = .dark
+            saveView(
+                PopoverRootView(vm: vm, useScrollView: false)
+                    .environment(\.colorScheme, .dark)
+                    .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+                to: "\(dir)/v260_settings_\(authLabel)_dark.png"
+            )
+            vm.appearanceMode = .light
+            saveView(
+                PopoverRootView(vm: vm, useScrollView: false)
+                    .environment(\.colorScheme, .light)
+                    .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+                to: "\(dir)/v260_settings_\(authLabel)_light.png"
+            )
+
+            vm.selectedTab = .cleanup
+            vm.selectedCleanupSectionRaw = "startup"
+            vm.appearanceMode = .dark
+            saveView(
+                PopoverRootView(vm: vm, useScrollView: false)
+                    .environment(\.colorScheme, .dark)
+                    .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+                to: "\(dir)/v260_cleanup_startup_\(authLabel)_dark.png"
+            )
+            vm.appearanceMode = .light
+            saveView(
+                PopoverRootView(vm: vm, useScrollView: false)
+                    .environment(\.colorScheme, .light)
+                    .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+                to: "\(dir)/v260_cleanup_startup_\(authLabel)_light.png"
+            )
+        }
+
+        vm.privilegedHelper.applyPreviewState(isAuthorized: true)
+        vm.selectedTab = .cleanup
+        vm.selectedCleanupSectionRaw = "caches"
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v260_cleanup_caches_dark.png"
+        )
+        vm.appearanceMode = .light
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .light)
+                .background(Color(red: 0.93, green: 0.94, blue: 0.96)),
+            to: "\(dir)/v260_cleanup_caches_light.png"
+        )
+
+        vm.selectedTab = .switches
+        vm.clamshellSleep.applyPreviewState(
+            isEnabled: true,
+            mode: .acOnly,
+            keepOnQuit: false,
+            isAuthorized: true,
+            isSleepDisabledActive: true,
+            externalConnected: true,
+            batteryPercent: 80
+        )
+        vm.appearanceMode = .dark
+        saveView(
+            PopoverRootView(vm: vm, useScrollView: false)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.12, green: 0.13, blue: 0.16)),
+            to: "\(dir)/v260_switches_enabled_dark.png"
+        )
 
         // Restore user's real ClipboardPrivacyGuard defaults
         if let v = savedClipboardEnabled {

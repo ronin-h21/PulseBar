@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum CleanupSection: String, CaseIterable, Identifiable {
+enum CleanupSection: String, CaseIterable, Identifiable {
     case caches = "缓存清理"
     case uninstaller = "应用卸载"
     case startup = "开机自启"
@@ -18,7 +18,22 @@ private enum CleanupSection: String, CaseIterable, Identifiable {
 
 struct CleanupTab: View {
     @Bindable var vm: PulseViewModel
-    @State private var activeSection: CleanupSection = .caches
+    @State private var activeSection: CleanupSection
+
+    init(vm: PulseViewModel, initialSection: CleanupSection? = nil) {
+        self.vm = vm
+        let resolved: CleanupSection
+        if let initialSection {
+            resolved = initialSection
+        } else {
+            switch vm.selectedCleanupSectionRaw {
+            case "startup": resolved = .startup
+            case "uninstaller": resolved = .uninstaller
+            default: resolved = .caches
+            }
+        }
+        self._activeSection = State(initialValue: resolved)
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -673,19 +688,39 @@ struct CleanupTab: View {
                             Spacer(minLength: 4)
 
                             if target.requiresFullDiskAccess {
-                                Button {
-                                    vm.openFullDiskAccessSettings()
-                                } label: {
-                                    Text("去授权")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3.5)
-                                        .background(Color.orange.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.orange)
+                                HStack(spacing: 5) {
+                                    Button {
+                                        vm.openTrashInFinder()
+                                    } label: {
+                                        Text("打开废纸篓")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3.5)
+                                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .help("在访达中直接打开废纸篓（免权限，升级永久可用）")
+
+                                    Button {
+                                        vm.openFullDiskAccessSettings()
+                                    } label: {
+                                        Text("授权")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .padding(.horizontal, 7.5)
+                                            .padding(.vertical, 3.5)
+                                            .background(Color.primary.opacity(0.065), in: Capsule())
+                                            .foregroundStyle(.secondary)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .help("授权完全磁盘访问后可在 PulseBar 内直接扫描与清空废纸篓")
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
                             } else {
                                 Text(Formatters.diskBytes(target.sizeBytes))
                                     .font(.system(size: 11, weight: .semibold))
@@ -725,7 +760,7 @@ struct CleanupTab: View {
     }
 
     private func targetIconColor(_ target: CleanupTarget) -> Color {
-        if target.requiresFullDiskAccess { return .orange }
+        if target.requiresFullDiskAccess { return .secondary }
         if target.sizeBytes > 100 * 1000 * 1000 { return .orange }
         return .secondary
     }
@@ -735,14 +770,47 @@ struct CleanupTab: View {
     private var launchItemsAuditCard: some View {
         let displayed = vm.filteredLaunchItems
         let hasRedundant = vm.redundantLaunchItemCount > 0
+        let hasSystemItems = vm.launchItems.contains { $0.scope == .globalAgent || $0.scope == .globalDaemon }
+        let helper = vm.privilegedHelper
 
         return GlassCard(padding: 11) {
             VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Label("开机与后台自启", systemImage: "bolt.shield")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if helper.isAuthorized {
+                        StatusPill(text: "免密已就绪", color: .green)
+                    } else if hasSystemItems {
+                        Button {
+                            helper.requestAuthorization()
+                        } label: {
+                            HStack(spacing: 3) {
+                                if helper.isBusy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 9, height: 9)
+                                }
+                                Text(helper.isBusy ? "授权中" : "一键免密")
+                            }
+                            .font(.system(size: 9.2, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.primary.opacity(0.065), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .disabled(helper.isBusy)
+                        .help("一次系统授权后，启停系统级开机项永久免弹窗")
+                    }
+
+                    Spacer(minLength: 4)
 
                     Button {
                         vm.openSystemLoginItemsSettings()
@@ -751,6 +819,7 @@ struct CleanupTab: View {
                             .font(.system(size: 9.8, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.plain)
                     .help("打开系统设置中的登录项与扩展")
@@ -918,7 +987,11 @@ struct CleanupTab: View {
             }
             .buttonStyle(.plain)
             .disabled(vm.busyLaunchItemID != nil || vm.isBatchDisablingLaunchItems)
-            .help(isSystemScope ? "需要管理员密码或触控 ID 确认" : (isDisabled ? "重新开启此自启项" : "关闭此自启项"))
+            .help(
+                isSystemScope
+                    ? (vm.privilegedHelper.isAuthorized ? (isDisabled ? "免密开启此系统自启项" : "免密关闭此系统自启项") : "需要管理员密码或触控 ID 确认")
+                    : (isDisabled ? "重新开启此自启项" : "关闭此自启项")
+            )
         }
         .padding(.vertical, 2)
     }

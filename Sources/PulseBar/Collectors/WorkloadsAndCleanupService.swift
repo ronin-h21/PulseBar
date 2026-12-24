@@ -339,7 +339,7 @@ final class WorkloadsAndCleanupService {
         let fm = FileManager.default
         var targets: [CleanupTarget] = []
 
-        // 1. Trash (detect macOS TCC / Full Disk Access cleanly)
+        // Detect Trash macOS TCC / Full Disk Access cleanly
         let trashPath = "\(home)/.Trash"
         var trashNeedsFDA = false
         var trashSize: UInt64 = 0
@@ -349,18 +349,23 @@ final class WorkloadsAndCleanupService {
         } catch {
             trashNeedsFDA = true
         }
-        targets.append(CleanupTarget(
+        let trashTarget = CleanupTarget(
             id: "trash",
             title: "系统废纸篓",
-            subtitle: trashNeedsFDA ? "受 macOS 隐私保护，授权完全磁盘访问后可扫描与清空" : "清空 ~/.Trash 中已删除文件",
+            subtitle: trashNeedsFDA ? "点右侧在访达快速清空，或授权后直接扫描大小" : "清空 ~/.Trash 中已删除文件",
             icon: "trash",
             paths: [trashPath],
             sizeBytes: trashSize,
             category: .trash,
             requiresFullDiskAccess: trashNeedsFDA
-        ))
+        )
 
-        // 2. Third-party User App Caches (skip com.apple.* & critical system caches)
+        // When FDA is granted, keep Trash at top as before; otherwise put zero-auth targets first
+        if !trashNeedsFDA {
+            targets.append(trashTarget)
+        }
+
+        // Third-party User App Caches (skip com.apple.* & critical system caches)
         let cachesRoot = "\(home)/Library/Caches"
         let safeCachePaths = safeThirdPartyCachePaths(in: cachesRoot)
         let safeCacheSize = safeCachePaths.reduce(UInt64(0)) { $0 + directorySize(atPath: $1) }
@@ -374,7 +379,7 @@ final class WorkloadsAndCleanupService {
             category: .cache
         ))
 
-        // 3. Developer & Package Manager Caches
+        // Developer & Package Manager Caches
         let devCandidates = [
             "\(home)/Library/Caches/Homebrew",
             "\(home)/Library/Caches/pip",
@@ -394,7 +399,7 @@ final class WorkloadsAndCleanupService {
             category: .devCache
         ))
 
-        // 4. User Logs
+        // User Logs
         var logPaths: [String] = []
         let userLogs = "\(home)/Library/Logs"
         if fm.fileExists(atPath: userLogs) {
@@ -411,6 +416,10 @@ final class WorkloadsAndCleanupService {
             category: .log
         ))
 
+        if trashNeedsFDA {
+            targets.append(trashTarget)
+        }
+
         return targets
     }
 
@@ -419,6 +428,7 @@ final class WorkloadsAndCleanupService {
         var freed: UInt64 = 0
 
         for path in target.paths {
+            guard !isProtectedRuntimeFile(path) else { continue }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
 
@@ -432,27 +442,11 @@ final class WorkloadsAndCleanupService {
             }
 
             if isDir.boolValue {
-                if target.id == "trash" || target.id == "user_logs" {
-                    // Clean contents inside folder, keep folder itself
-                    if let children = try? fm.contentsOfDirectory(atPath: path) {
-                        for child in children {
-                            let childPath = (path as NSString).appendingPathComponent(child)
-                            let sz = directorySize(atPath: childPath)
-                            if (try? fm.removeItem(atPath: childPath)) != nil {
-                                freed += sz
-                            }
-                        }
-                    }
-                } else {
-                    // Remove individual cache folder contents
-                    if let children = try? fm.contentsOfDirectory(atPath: path) {
-                        for child in children {
-                            let childPath = (path as NSString).appendingPathComponent(child)
-                            let sz = directorySize(atPath: childPath)
-                            if (try? fm.removeItem(atPath: childPath)) != nil {
-                                freed += sz
-                            }
-                        }
+                // Clean contents inside folder while keeping folder itself and preserving .sock/.pid/.lock files
+                if let children = try? fm.contentsOfDirectory(atPath: path) {
+                    for child in children {
+                        let childPath = (path as NSString).appendingPathComponent(child)
+                        freed += removeSafelyPreservingRuntimeFiles(atPath: childPath)
                     }
                 }
             } else {
@@ -466,6 +460,63 @@ final class WorkloadsAndCleanupService {
         return freed
     }
 
+    private func isProtectedRuntimeFile(_ path: String) -> Bool {
+        let lower = (path as NSString).lastPathComponent.lowercased()
+        if lower.hasSuffix(".sock") || lower.hasSuffix(".pid") || lower.hasSuffix(".lock") {
+            return true
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let type = attrs[.type] as? FileAttributeType,
+           type == .typeSocket {
+            return true
+        }
+        return false
+    }
+
+    private func containsProtectedRuntimeFile(atPath dirPath: String) -> Bool {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(atPath: dirPath) else { return false }
+        while let rel = enumerator.nextObject() as? String {
+            let full = (dirPath as NSString).appendingPathComponent(rel)
+            if isProtectedRuntimeFile(full) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func removeSafelyPreservingRuntimeFiles(atPath path: String) -> UInt64 {
+        guard !isProtectedRuntimeFile(path) else { return 0 }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+
+        if isDir.boolValue {
+            if containsProtectedRuntimeFile(atPath: path) {
+                var freed: UInt64 = 0
+                if let children = try? fm.contentsOfDirectory(atPath: path) {
+                    for child in children {
+                        let childPath = (path as NSString).appendingPathComponent(child)
+                        freed += removeSafelyPreservingRuntimeFiles(atPath: childPath)
+                    }
+                }
+                return freed
+            } else {
+                let sz = directorySize(atPath: path)
+                if (try? fm.removeItem(atPath: path)) != nil {
+                    return sz
+                }
+                return 0
+            }
+        } else {
+            let sz = fileSize(atPath: path)
+            if (try? fm.removeItem(atPath: path)) != nil {
+                return sz
+            }
+            return 0
+        }
+    }
+
     private func safeThirdPartyCachePaths(in root: String) -> [String] {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(atPath: root) else { return [] }
@@ -473,9 +524,17 @@ final class WorkloadsAndCleanupService {
             "com.apple.", "CloudKit", "FamilyCircle", "GeoServices",
             "Homebrew", "pip", "uv", "org.swift.swiftpm", "PulseBar"
         ]
+        let excludedInfraSubstrings = [
+            "docker", "orbstack", "utm", "qemu", "tailscale", "ollama",
+            "homeassistant", "homebridge", "go2rtc", "frigate", "parallels", "vmware"
+        ]
         return items.compactMap { name in
             if name.hasPrefix(".") { return nil }
             for prefix in excludedPrefixes where name.hasPrefix(prefix) || name == prefix {
+                return nil
+            }
+            let lower = name.lowercased()
+            for keyword in excludedInfraSubstrings where lower.contains(keyword) {
                 return nil
             }
             return (root as NSString).appendingPathComponent(name)
@@ -636,13 +695,27 @@ final class WorkloadsAndCleanupService {
         return "sudo launchctl bootout \(domain) '\(item.plistPath)' 2>/dev/null; sudo launchctl disable \(domain)/\(item.label)"
     }
 
-    /// Native macOS Touch ID / Administrator elevation for toggling a single system-level launch item
+    /// Toggle a single system-level launch item via unified zero-prompt helper when installed,
+    /// falling back to native macOS administrator elevation otherwise.
     func setSystemLaunchItemEnabled(_ item: BackgroundLaunchItem, enable: Bool) -> (ok: Bool, message: String) {
         guard item.scope == .globalAgent || item.scope == .globalDaemon else {
             return (false, "仅支持系统级启动项")
         }
         guard isValidSystemLaunchItem(item) else {
             return (false, "启动项路径校验未通过，已拒绝操作")
+        }
+
+        if PrivilegedHelperManager.isInstalledOnDisk() && isHelperCompatibleLabel(item.label) {
+            let domain = (item.scope == .globalDaemon) ? "system" : "gui/\(getuid())"
+            let action = enable ? "enable" : "disable"
+            let res = PrivilegedHelperManager.runHelper(
+                ["launchctl", action, domain, item.label, item.plistPath],
+                timeout: 5.0
+            )
+            if res.ok {
+                return (true, enable ? "已开启 \(item.displayName)" : "已关闭 \(item.displayName)")
+            }
+            return (false, res.stderr.isEmpty ? "系统操作失败" : "操作失败：\(res.stderr)")
         }
 
         let cmd = systemLaunchctlCommand(for: item, enable: enable)
@@ -653,13 +726,55 @@ final class WorkloadsAndCleanupService {
         return (false, res.message)
     }
 
-    /// Native macOS Touch ID / Administrator elevation for batch-disabling multiple system-level launch items in ONE prompt
+    /// Batch-disable multiple system-level launch items via unified zero-prompt helper when installed,
+    /// falling back to a single native administrator prompt otherwise.
     func disableSystemLaunchItemsBatch(_ items: [BackgroundLaunchItem]) -> (ok: Bool, count: Int, message: String) {
         let validItems = items.filter {
             ($0.scope == .globalAgent || $0.scope == .globalDaemon) && isValidSystemLaunchItem($0)
         }
         guard !validItems.isEmpty else {
             return (false, 0, "没有可停用的系统级后台项")
+        }
+
+        if PrivilegedHelperManager.isInstalledOnDisk() {
+            var succeeded = 0
+            var fallbackItems: [BackgroundLaunchItem] = []
+            var lastErr = ""
+            let uid = getuid()
+
+            for item in validItems {
+                guard isHelperCompatibleLabel(item.label) else {
+                    fallbackItems.append(item)
+                    continue
+                }
+                let domain = (item.scope == .globalDaemon) ? "system" : "gui/\(uid)"
+                let res = PrivilegedHelperManager.runHelper(
+                    ["launchctl", "disable", domain, item.label, item.plistPath],
+                    timeout: 5.0
+                )
+                if res.ok {
+                    succeeded += 1
+                } else if !res.stderr.isEmpty {
+                    lastErr = res.stderr
+                }
+            }
+
+            if !fallbackItems.isEmpty {
+                let fallbackCmd = fallbackItems
+                    .map { systemLaunchctlCommand(for: $0, enable: false) }
+                    .joined(separator: "; ")
+                let fallbackRes = runAdminShellScript(fallbackCmd)
+                if fallbackRes.ok {
+                    succeeded += fallbackItems.count
+                } else if !fallbackRes.message.isEmpty {
+                    lastErr = fallbackRes.message
+                }
+            }
+
+            if succeeded > 0 {
+                return (true, succeeded, "已停用 \(succeeded) 个系统级后台项")
+            }
+            return (false, 0, lastErr.isEmpty ? "停用系统级后台项失败" : "操作失败：\(lastErr)")
         }
 
         let combinedCmd = validItems
@@ -671,6 +786,10 @@ final class WorkloadsAndCleanupService {
             return (true, validItems.count, "已停用 \(validItems.count) 个系统级后台项")
         }
         return (false, 0, res.message)
+    }
+
+    private func isHelperCompatibleLabel(_ label: String) -> Bool {
+        label.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
     }
 
     private func isValidSystemLaunchItem(_ item: BackgroundLaunchItem) -> Bool {

@@ -19,7 +19,10 @@ struct SettingsTab: View {
             // Card 4: Proactive Health Alerts (Compact 2-Line Card)
             healthAlertsCard
 
-            // Card 5: General Settings (Pro View, Appearance, Polling, Login)
+            // Card 5: Unified System Authorization (Compact 2-Line Card, Zero Daemon)
+            unifiedAuthCard
+
+            // Card 6: General Settings (Pro View, Appearance, Polling, Login)
             systemPreferencesCard
         }
     }
@@ -345,7 +348,106 @@ struct SettingsTab: View {
         .buttonStyle(TactileCardButtonStyle())
     }
 
-    // MARK: - Card 4: General Settings
+    // MARK: - Card 4: Unified System Authorization (Compact 2-Line Card)
+
+    private var unifiedAuthCard: some View {
+        let helper = vm.privilegedHelper
+        let authorized = helper.isAuthorized
+
+        return GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 7) {
+                // Line 1: Shield icon + title + status pill + in-place morphing capsule action
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(authorized ? Color.green : Color.secondary)
+
+                    Text("系统统一授权")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    StatusPill(
+                        text: authorized ? "已授权 · 升级免重授" : "未授权",
+                        color: authorized ? .green : .secondary
+                    )
+
+                    Spacer(minLength: 4)
+
+                    unifiedAuthControl
+                }
+
+                // Line 2: Calm single-line explanation
+                Text("一次授权后，合盖不休眠与系统开机项精简永久免弹窗（0 后台常驻）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var unifiedAuthControl: some View {
+        let helper = vm.privilegedHelper
+
+        Group {
+            if helper.isBusy {
+                HStack(spacing: 4) {
+                    MiniRingSpinner(tint: Color.accentColor)
+                    Text("授权中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8.5)
+                .frame(height: 22)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            } else if helper.isAuthorized {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        helper.revokeAuthorization()
+                    }
+                } label: {
+                    Text("撤销")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background(Color.primary.opacity(0.065), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help("撤销系统统一授权，并恢复系统默认休眠策略")
+            } else {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        helper.requestAuthorization()
+                    }
+                } label: {
+                    Text("一键授权")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help("仅授权一次，升级应用无需重新授权，0 后台常驻进程")
+            }
+        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: helper.isAuthorized)
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: helper.isBusy)
+    }
+
+    // MARK: - Card 5: General Settings
 
     private var systemPreferencesCard: some View {
         GlassCard(padding: 12) {

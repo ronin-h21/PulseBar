@@ -26,12 +26,13 @@ enum ClamshellMode: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class ClamshellSleepController {
     private static let logger = Logger(subsystem: "com.pulsebar.app", category: "ClamshellSleep")
-    static let sudoersPath = "/etc/sudoers.d/pulsebar-clamshell"
+    nonisolated static let sudoersPath = PrivilegedHelperManager.legacyClamshellSudoersPath
 
     private static let enabledKey = "PulseBar.clamshell.isEnabled"
     private static let modeKey = "PulseBar.clamshell.mode"
     private static let keepOnQuitKey = "PulseBar.clamshell.keepOnQuit"
 
+    private let helper: PrivilegedHelperManager
     // Dedicated serial queue for ordered pmset execution (zero overlapping sudo calls)
     private let pmsetQueue = DispatchQueue(label: "com.pulsebar.clamshell.pmset", qos: .userInitiated)
 
@@ -62,8 +63,24 @@ final class ClamshellSleepController {
     }
 
     // Observable Runtime State
-    private(set) var isAuthorized: Bool = false
-    private(set) var isBusyAuthorizing: Bool = false
+    private var legacyAuthorizedOnDisk: Bool = false
+    private var authRejectedBySudo: Bool = false
+    private var previewAuthorizedOverride: Bool? = nil
+
+    var isAuthorized: Bool {
+        if let override = previewAuthorizedOverride {
+            return override
+        }
+        if authRejectedBySudo {
+            return false
+        }
+        return helper.isAuthorized || legacyAuthorizedOnDisk
+    }
+
+    var isBusyAuthorizing: Bool {
+        isPreviewMode ? false : helper.isBusy
+    }
+
     private(set) var isSleepDisabledActive: Bool = false
     private(set) var externalSystemSleepDisabled: Bool = false
 
@@ -101,7 +118,8 @@ final class ClamshellSleepController {
     private var isPreviewMode: Bool = false
     private var powerListenerToken: PowerListenerToken? = nil
 
-    init() {
+    init(helper: PrivilegedHelperManager) {
+        self.helper = helper
         let previewLaunch = CommandLine.arguments.contains("--render-previews")
         self.isPreviewMode = previewLaunch
 
@@ -118,7 +136,7 @@ final class ClamshellSleepController {
 
         guard !previewLaunch else { return }
 
-        self.isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath)
+        self.legacyAuthorizedOnDisk = FileManager.default.fileExists(atPath: Self.sudoersPath)
         let power = Self.readLivePowerSourceSnapshot()
         self.lastExternalConnected = power.externalConnected
         self.lastBatteryPercent = power.batteryPercent
@@ -156,69 +174,36 @@ final class ClamshellSleepController {
         "enabled=\(isEnabled) auth=\(isAuthorized) mode=\(mode.rawValue) active=\(isSleepDisabledActive) external=\(externalSystemSleepDisabled) keepOnQuit=\(keepOnQuit) ac=\(lastExternalConnected) bat=\(lastBatteryPercent)%"
     }
 
-    // MARK: - Strict Minimal Sudoers Authorization
+    // MARK: - Unified Privileged Helper Authorization
 
     static func isValidSudoersUsername(_ username: String) -> Bool {
-        guard !username.isEmpty, username.count <= 64 else { return false }
-        return username.range(of: #"^[a-zA-Z0-9._-]+$"#, options: .regularExpression) != nil
+        PrivilegedHelperManager.isValidUsername(username)
     }
 
     func requestAuthorization(enableAfter: Bool = true) {
         guard !isPreviewMode else { return }
         guard !isBusyAuthorizing else { return }
 
-        let user = NSUserName()
-        guard Self.isValidSudoersUsername(user) else {
-            Self.logger.error("Refusing to write sudoers rule: invalid username")
-            onToast?("当前系统用户名不符合安全校验规则，无法写入授权", "exclamationmark.triangle.fill", true)
-            return
-        }
+        helper.requestAuthorization { [weak self] ok in
+            guard let self else { return }
+            self.legacyAuthorizedOnDisk = FileManager.default.fileExists(atPath: Self.sudoersPath)
+            self.authRejectedBySudo = false
+            self.nextRetryAt = .distantPast
+            self.lastAppliedSleepDisabled = nil
 
-        isBusyAuthorizing = true
+            if ok && self.isAuthorized {
+                let livePower = Self.readLivePowerSourceSnapshot()
+                self.lastExternalConnected = livePower.externalConnected
+                self.lastBatteryPercent = livePower.batteryPercent
 
-        let sudoersFile = Self.sudoersPath
-        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
-        let shellCmd = """
-        tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && printf '%s\\n' '\(rule)' > "$tmp" && /usr/sbin/visudo -cf "$tmp" && install -m 0440 -o root -g wheel "$tmp" '\(sudoersFile)'
-        """
-        let escaped = shellCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-
-        Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try? proc.run()
-            proc.waitUntilExit()
-            let ok = (proc.terminationStatus == 0)
-
-            await MainActor.run {
-                self.isBusyAuthorizing = false
-                self.isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath)
-                self.nextRetryAt = .distantPast
-                self.lastAppliedSleepDisabled = nil
-
-                if ok && self.isAuthorized {
-                    let livePower = Self.readLivePowerSourceSnapshot()
-                    self.lastExternalConnected = livePower.externalConnected
-                    self.lastBatteryPercent = livePower.batteryPercent
-
-                    if enableAfter {
-                        if self.isEnabled {
-                            self.reconcile(reason: "authorized", forceAllowRetry: true)
-                        } else {
-                            self.isEnabled = true
-                        }
+                if enableAfter {
+                    if self.isEnabled {
+                        self.reconcile(reason: "authorized", forceAllowRetry: true)
                     } else {
-                        self.syncSystemState()
+                        self.isEnabled = true
                     }
-                    self.onToast?("已授权合盖不休眠（仅限 pmset disablesleep）", "laptopcomputer", false)
                 } else {
-                    self.onToast?("未完成授权，已取消合盖不休眠", "xmark.circle.fill", true)
+                    self.syncSystemState()
                 }
             }
         }
@@ -227,51 +212,54 @@ final class ClamshellSleepController {
     func revokeAuthorization() {
         guard !isPreviewMode else { return }
         guard !isBusyAuthorizing else { return }
-        isBusyAuthorizing = true
 
-        let shouldRestoreSleep = isAuthorized && (isSleepDisabledActive || isEnabled)
-        let sudoersFile = Self.sudoersPath
-        let script = "do shell script \"rm -f '\(sudoersFile)'\" with administrator privileges"
+        let shouldRestoreLegacy = !PrivilegedHelperManager.isInstalledOnDisk()
+            && FileManager.default.fileExists(atPath: Self.sudoersPath)
+            && (isSleepDisabledActive || isEnabled)
         let queue = pmsetQueue
 
-        Task.detached(priority: .userInitiated) {
-            if shouldRestoreSleep {
+        self.isSleepDisabledActive = false
+        self.lastAppliedSleepDisabled = nil
+        self.withInternalSync {
+            self.isEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        }
+
+        if shouldRestoreLegacy {
+            Task.detached(priority: .userInitiated) {
                 _ = queue.sync {
-                    Self.runSudoPmset(disableSleep: false, timeoutSeconds: 3.0)
+                    Self.runLegacySudoPmset(disableSleep: false, timeoutSeconds: 3.0)
+                }
+                await MainActor.run {
+                    self.helper.revokeAuthorization { [weak self] _ in
+                        self?.syncSystemState()
+                    }
                 }
             }
+        } else {
+            helper.revokeAuthorization { [weak self] _ in
+                self?.syncSystemState()
+            }
+        }
+    }
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try? proc.run()
-            proc.waitUntilExit()
-            let ok = (proc.terminationStatus == 0)
+    func handleUnifiedAuthorizationChanged(_ authorized: Bool) {
+        guard !isPreviewMode else { return }
+        legacyAuthorizedOnDisk = FileManager.default.fileExists(atPath: Self.sudoersPath)
+        authRejectedBySudo = false
+        nextRetryAt = .distantPast
 
-            await MainActor.run {
-                self.isBusyAuthorizing = false
-                let fileStillExists = FileManager.default.fileExists(atPath: Self.sudoersPath)
-                self.isAuthorized = fileStillExists
-                self.isSleepDisabledActive = false
-                self.lastAppliedSleepDisabled = nil
-
-                self.withInternalSync {
+        if !authorized && !isAuthorized {
+            isSleepDisabledActive = false
+            lastAppliedSleepDisabled = nil
+            if isEnabled {
+                withInternalSync {
                     self.isEnabled = false
                     UserDefaults.standard.set(false, forKey: Self.enabledKey)
                 }
-
-                if ok || !fileStillExists {
-                    self.isAuthorized = false
-                    self.syncSystemState()
-                    self.onToast?("已撤销合盖不休眠授权并恢复默认休眠", "checkmark.circle.fill", false)
-                } else {
-                    self.syncSystemState()
-                    self.onToast?("已取消撤销授权，合盖不休眠已关闭", "info.circle", true)
-                }
             }
         }
+        syncSystemState()
     }
 
     // MARK: - Power State Updates & System Sync
@@ -291,7 +279,11 @@ final class ClamshellSleepController {
     func syncSystemState() {
         guard !isPreviewMode else { return }
 
-        isAuthorized = FileManager.default.fileExists(atPath: Self.sudoersPath)
+        helper.syncStatus()
+        legacyAuthorizedOnDisk = FileManager.default.fileExists(atPath: Self.sudoersPath)
+        if helper.isAuthorized {
+            authRejectedBySudo = false
+        }
         let livePower = Self.readLivePowerSourceSnapshot()
         lastExternalConnected = livePower.externalConnected
         lastBatteryPercent = livePower.batteryPercent
@@ -314,7 +306,7 @@ final class ClamshellSleepController {
         guard !isPreviewMode else { return }
         stopPowerListener()
         guard isAuthorized, !keepOnQuit, (isSleepDisabledActive || isEnabled) else { return }
-        _ = Self.runSudoPmset(disableSleep: false, timeoutSeconds: 1.5)
+        _ = Self.runPmsetDisablesleep(disableSleep: false, timeoutSeconds: 1.5)
         isSleepDisabledActive = false
         lastAppliedSleepDisabled = false
     }
@@ -335,8 +327,7 @@ final class ClamshellSleepController {
         self.isEnabled = isEnabled
         self.mode = mode
         self.keepOnQuit = keepOnQuit
-        self.isAuthorized = isAuthorized
-        self.isBusyAuthorizing = false
+        self.previewAuthorizedOverride = isAuthorized
         self.isSleepDisabledActive = isSleepDisabledActive
         self.externalSystemSleepDisabled = externalSystemSleepDisabled
         self.lastExternalConnected = externalConnected
@@ -432,11 +423,12 @@ final class ClamshellSleepController {
         let queue = pmsetQueue
 
         queue.async { [weak self] in
-            let res = Self.runSudoPmset(disableSleep: desired, timeoutSeconds: 5.0)
+            let res = Self.runPmsetDisablesleep(disableSleep: desired, timeoutSeconds: 5.0)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if res.ok {
                     self.nextRetryAt = .distantPast
+                    self.authRejectedBySudo = false
                     if gen == self.applyGeneration {
                         self.lastAppliedSleepDisabled = desired
                         self.isSleepDisabledActive = desired
@@ -450,10 +442,11 @@ final class ClamshellSleepController {
                     self.lastAppliedSleepDisabled = nil
                     self.nextRetryAt = Date().addingTimeInterval(60)
 
-                    let exists = FileManager.default.fileExists(atPath: Self.sudoersPath)
+                    self.helper.syncStatus()
+                    self.legacyAuthorizedOnDisk = FileManager.default.fileExists(atPath: Self.sudoersPath)
                     let authRejected = res.output.localizedCaseInsensitiveContains("password is required")
                         || res.output.localizedCaseInsensitiveContains("not allowed")
-                    self.isAuthorized = exists && !authRejected
+                    self.authRejectedBySudo = authRejected
                     if !self.isAuthorized {
                         self.isSleepDisabledActive = false
                     }
@@ -569,7 +562,28 @@ final class ClamshellSleepController {
         }
     }
 
-    private nonisolated static func runSudoPmset(
+    private final class LegacyPipeBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private nonisolated static func runPmsetDisablesleep(
+        disableSleep: Bool,
+        timeoutSeconds: Double
+    ) -> (ok: Bool, exitCode: Int32, output: String) {
+        if PrivilegedHelperManager.isInstalledOnDisk() {
+            let res = PrivilegedHelperManager.runHelper(
+                ["clamshell", disableSleep ? "on" : "off"],
+                timeout: timeoutSeconds
+            )
+            return (res.ok, res.exitCode, res.stderr)
+        }
+        if FileManager.default.fileExists(atPath: Self.sudoersPath) {
+            return runLegacySudoPmset(disableSleep: disableSleep, timeoutSeconds: timeoutSeconds)
+        }
+        return (false, -3, "not authorized")
+    }
+
+    private nonisolated static func runLegacySudoPmset(
         disableSleep: Bool,
         timeoutSeconds: Double
     ) -> (ok: Bool, exitCode: Int32, output: String) {
@@ -592,17 +606,26 @@ final class ClamshellSleepController {
             return (false, -1, error.localizedDescription)
         }
 
+        let errBox = LegacyPipeBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
         let waitResult = finishedSem.wait(timeout: .now() + timeoutSeconds)
         if waitResult == .timedOut {
             if proc.isRunning {
                 proc.terminate()
             }
-            try? errPipe.fileHandleForReading.close()
+            _ = finishedSem.wait(timeout: .now() + 0.5)
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return (false, -2, "timeout")
         }
 
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        let errStr = String(data: errBox.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (proc.terminationStatus == 0, proc.terminationStatus, errStr)
     }
 }

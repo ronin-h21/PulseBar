@@ -531,7 +531,7 @@ struct SwitchesTab: View {
                     }
                 } else if !cs.isAuthorized {
                     HStack(spacing: 8) {
-                        Text("首次开启需一次系统授权")
+                        Text("首次开启完成统一授权")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -609,27 +609,7 @@ struct SwitchesTab: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(TactileCardButtonStyle())
-                        .help("勾选后退出 PulseBar 仍维持合盖不休眠")
-
-                        Button {
-                            cs.revokeAuthorization()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "xmark.shield")
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text("撤销")
-                                    .font(.system(size: 9.8, weight: .medium))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 3.5)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .foregroundStyle(.secondary)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .help("撤销合盖休眠授权并恢复默认")
+                        .help("勾选后退出 PulseBar 仍维持合盖不休眠；可在「设置 → 系统统一授权」中撤销权限")
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }

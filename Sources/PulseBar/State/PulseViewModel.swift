@@ -36,10 +36,11 @@ final class PulseViewModel {
     var cleanupTargets: [CleanupTarget] = []
     var launchItems: [BackgroundLaunchItem] = []
 
-    // Native System Switches, Battery Charge Limiter, Clamshell Sleep, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
+    // Native System Switches, Unified Privileged Helper, Battery Charge Limiter, Clamshell Sleep, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
     let switches = SwitchController()
+    let privilegedHelper = PrivilegedHelperManager()
     let batteryLimit = BatteryChargeController()
-    let clamshellSleep = ClamshellSleepController()
+    let clamshellSleep: ClamshellSleepController
     let updater = AppUpdateController()
     let healthAlerts = HealthAlertManager()
     let clipboardGuard = ClipboardPrivacyGuard()
@@ -79,6 +80,7 @@ final class PulseViewModel {
     var selectedTab: DashboardTab = .overview {
         didSet {
             if selectedTab == .cleanup {
+                privilegedHelper.syncStatus()
                 let stale = lastCleanupScan.map { Date().timeIntervalSince($0) > 20 } ?? true
                 if (cleanupTargets.isEmpty || stale) && !isScanningCleanup {
                     Task { await scanCleanupAndLaunchItems() }
@@ -88,13 +90,17 @@ final class PulseViewModel {
             } else if selectedTab == .switches {
                 switches.syncAllStates(includeBluetooth: true)
                 batteryLimit.refreshAuthorizationState()
+                privilegedHelper.syncStatus()
                 clamshellSleep.syncSystemState()
+            } else if selectedTab == .settings {
+                privilegedHelper.syncStatus()
             }
         }
     }
     var processSortMode: ProcessSortMode = .cpu {
         didSet { frozenProcessOrder = nil }
     }
+    var selectedCleanupSectionRaw: String = "caches"
     var launchItemFilter: LaunchItemFilter = .all
     var isPopoverOpen: Bool = false
     var toast: ToastNotice? = nil
@@ -287,6 +293,7 @@ final class PulseViewModel {
     private var iconCache: [String: NSImage] = [:]
 
     init() {
+        self.clamshellSleep = ClamshellSleepController(helper: self.privilegedHelper)
         let defaults = UserDefaults.standard
         let savedInterval = defaults.double(forKey: "PulseBar.refreshInterval")
         self.refreshInterval = savedInterval >= 1.5 ? savedInterval : 3.0
@@ -346,6 +353,12 @@ final class PulseViewModel {
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         self.switches.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
+        }
+        self.privilegedHelper.onToast = { [weak self] msg, icon, isErr in
+            self?.showToast(msg, icon: icon, isError: isErr)
+        }
+        self.privilegedHelper.onAuthorizationChanged = { [weak self] authorized in
+            self?.clamshellSleep.handleUnifiedAuthorizationChanged(authorized)
         }
         self.batteryLimit.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
@@ -581,6 +594,7 @@ final class PulseViewModel {
 
     func onPopoverOpened() {
         isPopoverOpen = true
+        privilegedHelper.syncStatus()
         batteryLimit.refreshAuthorizationState()
         clamshellSleep.syncSystemState()
         refreshQuickIPAddresses()
@@ -883,7 +897,12 @@ final class PulseViewModel {
 
             let heavyApps = Array(
                 freshProcs
-                    .filter { !$0.isProtected && $0.id != myPID && $0.id != frontmostPID && $0.rssBytes >= 1_200_000_000 }
+                    .filter {
+                        $0.id != myPID
+                            && $0.id != frontmostPID
+                            && $0.rssBytes >= 1_200_000_000
+                            && self.isSafeQuickOptimizeQuitCandidate($0)
+                    }
                     .sorted { $0.rssBytes > $1.rssBytes }
                     .prefix(3)
             )
@@ -920,12 +939,43 @@ final class PulseViewModel {
         }
     }
 
+    private static let protectedInfraKeywords: [String] = [
+        "docker", "orbstack", "colima", "podman",
+        "utm", "qemu", "virtualization", "parallels", "vmware",
+        "tailscale", "ollama",
+        "homeassistant", "home assistant", "haos", "homebridge",
+        "go2rtc", "frigate", "mosquitto", "cloudflared", "nginx", "caddy",
+        "terminal", "iterm", "warp"
+    ]
+
+    private func isSafeQuickOptimizeQuitCandidate(_ entry: ProcessEntry) -> Bool {
+        guard !entry.isProtected else { return false }
+        guard let app = NSRunningApplication(processIdentifier: entry.id),
+              app.activationPolicy == .regular else {
+            return false
+        }
+        let haystacks = [
+            entry.name.lowercased(),
+            entry.path.lowercased(),
+            app.bundleIdentifier?.lowercased() ?? "",
+            app.localizedName?.lowercased() ?? ""
+        ]
+        for keyword in Self.protectedInfraKeywords {
+            if haystacks.contains(where: { $0.contains(keyword) }) {
+                return false
+            }
+        }
+        return true
+    }
+
     func quitHeavyAppFromOptimize(_ entry: ProcessEntry) {
-        guard !entry.isProtected else {
-            showToast("系统关键进程受保护，无法结束", icon: "shield.lefthalf.filled", isError: true)
+        guard isSafeQuickOptimizeQuitCandidate(entry),
+              let app = NSRunningApplication(processIdentifier: entry.id),
+              app.activationPolicy == .regular else {
+            showToast("后台服务受保护，请前往进程页手动管理", icon: "shield.lefthalf.filled", isError: true)
             return
         }
-        let ok = workloadService.terminateProcess(pid: entry.id, force: false)
+        let ok = app.terminate()
         if ok {
             frozenProcessOrder = nil
             quickOptimizeResult?.heavyApps.removeAll { $0.id == entry.id }
@@ -1114,6 +1164,7 @@ final class PulseViewModel {
         OS: \(hardware.macOSVersion)
         Footprint: \(Formatters.bytes(selfFootprint.memoryBytes)) | CPU \(String(format: "%.1f%%", selfFootprint.cpuPercent))
         Network: \(network.primaryInterface) IP=\(lanIP) Tailscale=\(tsIP) Proxy=\(network.proxySummary)
+        UnifiedAuth: installed=\(privilegedHelper.isAuthorized)
         BatteryLimit: backend=\(batteryLimit.backend.rawValue) enabled=\(batteryLimit.isEnabled) auth=\(batteryLimit.isAuthorized) unsupported=\(batteryLimit.isHardwareUnsupported) key=\(batteryLimit.activeSMCKey) probe=\(batteryLimit.lastSMCProbeNote) limit=\(batteryLimit.chargeLimit)% sailing=\(batteryLimit.sailingDelta)%
         ClamshellSleep: \(clamshellSleep.diagnosticsSummary)
         BarHider: enabled=\(barHiderEnabled) collapsed=\(barHiderIsCollapsed) nativeMenuBarAgent=\(hasSystemNativeBarHider) \(hiderGeo)
@@ -1289,6 +1340,12 @@ final class PulseViewModel {
         }
     }
 
+    func openTrashInFinder() {
+        let trashURL = URL(fileURLWithPath: NSHomeDirectory() + "/.Trash")
+        NSWorkspace.shared.open(trashURL)
+        showToast("已在访达打开废纸篓", icon: "trash")
+    }
+
     func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
@@ -1300,6 +1357,18 @@ final class PulseViewModel {
         if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
             NSWorkspace.shared.open(url)
             showToast("已打开系统登录项设置", icon: "gearshape")
+        }
+    }
+
+    private func ensureUnifiedAuthorization() async -> Bool {
+        privilegedHelper.syncStatus()
+        if privilegedHelper.isAuthorized {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            privilegedHelper.requestAuthorization { ok in
+                continuation.resume(returning: ok)
+            }
         }
     }
 
@@ -1324,6 +1393,13 @@ final class PulseViewModel {
             }
         } else {
             Task {
+                if !self.privilegedHelper.isAuthorized {
+                    let authorized = await self.ensureUnifiedAuthorization()
+                    guard authorized else {
+                        self.busyLaunchItemID = nil
+                        return
+                    }
+                }
                 let result = await Task.detached(priority: .userInitiated) {
                     svc.setSystemLaunchItemEnabled(item, enable: enable)
                 }.value
@@ -1364,10 +1440,19 @@ final class PulseViewModel {
             }
 
             var sysResult: (ok: Bool, count: Int, message: String) = (true, 0, "")
+            var skippedSystemDueToAuth = false
             if !systemItems.isEmpty {
-                sysResult = await Task.detached(priority: .userInitiated) {
-                    svc.disableSystemLaunchItemsBatch(systemItems)
-                }.value
+                if !self.privilegedHelper.isAuthorized {
+                    let authorized = await self.ensureUnifiedAuthorization()
+                    if !authorized {
+                        skippedSystemDueToAuth = true
+                    }
+                }
+                if !skippedSystemDueToAuth {
+                    sysResult = await Task.detached(priority: .userInitiated) {
+                        svc.disableSystemLaunchItemsBatch(systemItems)
+                    }.value
+                }
             }
 
             await self.scanCleanupAndLaunchItems()
@@ -1376,6 +1461,8 @@ final class PulseViewModel {
             let totalDisabled = disabledUserCount + (sysResult.ok ? sysResult.count : 0)
             if totalDisabled > 0 {
                 self.showToast("已一键停用 \(totalDisabled) 个冗余后台项", icon: "checkmark.circle.fill")
+            } else if skippedSystemDueToAuth {
+                // Toast already displayed by privilegedHelper.requestAuthorization
             } else if !sysResult.ok {
                 let msg = sysResult.message.isEmpty ? "已取消管理员授权" : sysResult.message
                 self.showToast(msg, icon: "exclamationmark.triangle.fill", isError: true)
