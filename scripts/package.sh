@@ -132,9 +132,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.1</string>
+    <string>2.4.2</string>
     <key>CFBundleVersion</key>
-    <string>241</string>
+    <string>242</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -152,6 +152,23 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${PULSEBAR_SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "auto" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"PulseBar Local Signer"'; then
+    SIGN_IDENTITY="PulseBar Local Signer"
+    echo "==> Auto-detected local signing identity: ${SIGN_IDENTITY}"
+  else
+    SIGN_IDENTITY="-"
+    echo "==> Local signing identity not found; falling back to ad-hoc signing (-)"
+  fi
+fi
+
+if [ "$SIGN_IDENTITY" != "-" ]; then
+  echo "==> Codesigning with identity: ${SIGN_IDENTITY} (hardened runtime)"
+  codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "==> Codesigning with ad-hoc identity (-)"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 echo "==> Packaged cleanly at: ${APP_BUNDLE}"
 ls -lh "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"

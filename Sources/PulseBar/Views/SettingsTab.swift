@@ -7,20 +7,20 @@ struct SettingsTab: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Card 1: Modular Menu Bar Customization + Real-Time Preview
+            // Card 1: Software Update, Version, Footprint & Diagnostics (prominent at top without scrolling)
+            aboutAndDiagnosticsCard
+
+            // Card 2: Modular Menu Bar Customization + Real-Time Preview
             menuBarCustomizerCard
 
-            // Card 2: Minimal 2-Line Menu Bar Icon Hider (~58pt)
+            // Card 3: Minimal 2-Line Menu Bar Icon Hider (~58pt)
             menuBarHiderCard
 
-            // Card 3: Proactive Health Alerts (Compact 2-Line Card)
+            // Card 4: Proactive Health Alerts (Compact 2-Line Card)
             healthAlertsCard
 
-            // Card 4: General Settings (Pro View, Appearance, Polling, Login)
+            // Card 5: General Settings (Pro View, Appearance, Polling, Login)
             systemPreferencesCard
-
-            // Card 5: Device Profile + Resource Footprint + Diagnostics
-            aboutAndDiagnosticsCard
         }
     }
 

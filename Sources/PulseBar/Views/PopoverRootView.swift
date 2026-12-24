@@ -135,6 +135,38 @@ private struct PopoverHeaderBar: View {
 
             Spacer()
 
+            if let latestVersion = vm.updater.availableVersion {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                        vm.selectedTab = .settings
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("v\(latestVersion)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .monospacedDigit()
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.green.opacity(0.15))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.green.opacity(0.32), lineWidth: 0.7)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .help("发现新版本 v\(latestVersion)，点击前往设置一键更新")
+            }
+
             if vm.barHiderEnabled {
                 Button {
                     vm.toggleBarHiderCollapsed()

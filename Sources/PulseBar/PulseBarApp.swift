@@ -728,6 +728,30 @@ private enum PreviewDumper {
             .background(Color(red: 0.93, green: 0.94, blue: 0.96))
         saveView(lightSwitches, to: "\(dir)/v4_light_开关.png")
 
+        // v2.4.2 SettingsTab top-mounted Update card (Dark + Light) & Update-Available header/tab indicator
+        vm.selectedTab = .settings
+        vm.updater.state = .idle
+        vm.appearanceMode = .dark
+        let settingsDark242 = PopoverRootView(vm: vm, useScrollView: false)
+            .environment(\.colorScheme, .dark)
+            .background(Color(red: 0.12, green: 0.13, blue: 0.16))
+        saveView(settingsDark242, to: "\(dir)/v242_settings_dark.png")
+
+        vm.appearanceMode = .light
+        let settingsLight242 = PopoverRootView(vm: vm, useScrollView: false)
+            .environment(\.colorScheme, .light)
+            .background(Color(red: 0.93, green: 0.94, blue: 0.96))
+        saveView(settingsLight242, to: "\(dir)/v242_settings_light.png")
+
+        let sampleTagURL = URL(string: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.4.3")!
+        vm.updater.state = .available(version: "2.4.3", releaseURL: sampleTagURL, zipURL: sampleTagURL, sumsURL: sampleTagURL)
+        vm.appearanceMode = .dark
+        let updateAvailDark = PopoverRootView(vm: vm, useScrollView: false)
+            .environment(\.colorScheme, .dark)
+            .background(Color(red: 0.12, green: 0.13, blue: 0.16))
+        saveView(updateAvailDark, to: "\(dir)/v242_update_available_dark.png")
+        vm.updater.state = .idle
+
         // Restore user's real ClipboardPrivacyGuard defaults
         if let v = savedClipboardEnabled {
             defaults.set(v, forKey: "PulseBar.clipboardGuard.isEnabled")

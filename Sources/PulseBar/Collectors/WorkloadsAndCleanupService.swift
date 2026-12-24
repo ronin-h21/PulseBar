@@ -16,6 +16,8 @@ final class WorkloadsAndCleanupService {
         }
 
         let myPID = ProcessInfo.processInfo.processIdentifier
+        let runningAppNames = buildRunningAppNameMap()
+        var bundleExecutableCache: [String: String?] = [:]
         var entries: [ProcessEntry] = []
         let lines = output.split(separator: "\n").dropFirst()
 
@@ -29,21 +31,29 @@ final class WorkloadsAndCleanupService {
                   let rssKB = UInt64(parts[2]) else { continue }
 
             let commPath = String(parts[3])
-            let displayName = cleanProcessName(from: commPath)
+            let resolvedPath = resolvedExecutablePath(for: pid) ?? commPath
+            let rawExecName = (resolvedPath as NSString).lastPathComponent
+            let displayName = resolveDisplayName(
+                pid: pid,
+                resolvedPath: resolvedPath,
+                runningAppNames: runningAppNames,
+                bundleExecutableCache: &bundleExecutableCache
+            )
             // Use exact Activity Monitor phys_footprint when permitted, fallback to RSS for root daemons
             let memBytes = processPhysicalFootprint(pid: pid) ?? (rssKB * 1024)
             let isProtected = pid == myPID ||
                 pid <= 1 ||
                 protectedExactNames.contains(displayName) ||
-                commPath.hasPrefix("/System/") ||
-                commPath.hasPrefix("/usr/libexec/") ||
-                commPath.hasPrefix("/usr/sbin/") ||
-                commPath.hasPrefix("/sbin/")
+                protectedExactNames.contains(rawExecName) ||
+                resolvedPath.hasPrefix("/System/") ||
+                resolvedPath.hasPrefix("/usr/libexec/") ||
+                resolvedPath.hasPrefix("/usr/sbin/") ||
+                resolvedPath.hasPrefix("/sbin/")
 
             entries.append(ProcessEntry(
                 id: pid,
                 name: displayName,
-                path: commPath,
+                path: resolvedPath,
                 cpuPercent: cpu,
                 rssBytes: memBytes,
                 isProtected: isProtected
@@ -51,6 +61,40 @@ final class WorkloadsAndCleanupService {
         }
 
         return entries
+    }
+
+    private func resolvedExecutablePath(for pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        let path = String(cString: buffer)
+        return path.isEmpty ? nil : path
+    }
+
+    private func buildRunningAppNameMap() -> [Int32: String] {
+        var map: [Int32: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            guard pid > 0 else { continue }
+            if let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                map[pid] = name
+            }
+        }
+        return map
+    }
+
+    private func resolveDisplayName(
+        pid: Int32,
+        resolvedPath: String,
+        runningAppNames: [Int32: String],
+        bundleExecutableCache: inout [String: String?]
+    ) -> String {
+        if let localized = runningAppNames[pid] {
+            return localized.precomposedStringWithCanonicalMapping
+        }
+        return cleanProcessName(from: resolvedPath, bundleExecutableCache: &bundleExecutableCache)
+            .precomposedStringWithCanonicalMapping
     }
 
     private func processPhysicalFootprint(pid: Int32) -> UInt64? {
@@ -71,14 +115,38 @@ final class WorkloadsAndCleanupService {
         return kill(pid, sig) == 0
     }
 
-    private func cleanProcessName(from path: String) -> String {
+    private func cleanProcessName(from path: String, bundleExecutableCache: inout [String: String?]) -> String {
         let last = (path as NSString).lastPathComponent
-        if path.contains(".app/") {
-            if let range = path.range(of: ".app") {
-                let prefix = String(path[..<range.lowerBound])
-                let appName = (prefix as NSString).lastPathComponent
-                if !appName.isEmpty && !appName.contains("Helper") && !appName.contains("XPC") {
-                    return appName
+        let marker = ".app/Contents/MacOS/"
+        if let range = path.range(of: marker) {
+            let prefix = String(path[..<range.lowerBound])
+            let execName = String(path[range.upperBound...])
+            // Map to localized .app display name ONLY for direct main .app executables;
+            // keep clean UTF-8 executable name for nested Helper/XPC/PlugIn sub-processes and sidecars.
+            if !prefix.contains(".app/"),
+               !execName.contains("/"),
+               !execName.isEmpty,
+               !execName.contains("Helper"),
+               !execName.contains("XPC") {
+                let appBundlePath = prefix + ".app"
+                let mainExec: String?
+                if let cached = bundleExecutableCache[appBundlePath] {
+                    mainExec = cached
+                } else {
+                    let loaded = Bundle(path: appBundlePath)?.object(forInfoDictionaryKey: "CFBundleExecutable") as? String
+                    bundleExecutableCache[appBundlePath] = loaded
+                    mainExec = loaded
+                }
+                if mainExec == execName {
+                    let display = FileManager.default.displayName(atPath: appBundlePath)
+                    let stripped = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+                    if !stripped.isEmpty {
+                        return stripped
+                    }
+                    let appName = (prefix as NSString).lastPathComponent
+                    if !appName.isEmpty {
+                        return appName
+                    }
                 }
             }
         }
@@ -201,6 +269,7 @@ final class WorkloadsAndCleanupService {
             7860, 8000, 8080, 8081, 8888, 9000, 9090, 11434, 27017
         ]
 
+        let runningAppNames = buildRunningAppNameMap()
         var currentPID: Int32 = 0
         var currentCmd: String = ""
         var seen = Set<String>()
@@ -230,11 +299,21 @@ final class WorkloadsAndCleanupService {
                     continue
                 }
 
+                let resolvedName: String
+                if let appName = runningAppNames[currentPID] {
+                    resolvedName = appName.precomposedStringWithCanonicalMapping
+                } else if let execPath = resolvedExecutablePath(for: currentPID) {
+                    let execLast = (execPath as NSString).lastPathComponent
+                    resolvedName = execLast.isEmpty ? currentCmd : execLast.precomposedStringWithCanonicalMapping
+                } else {
+                    resolvedName = currentCmd
+                }
+
                 let isDev = devPriorityPorts.contains(port) || (port >= 3000 && port <= 12000)
                 results.append(ListeningPortEntry(
                     port: port,
                     pid: currentPID,
-                    processName: currentCmd,
+                    processName: resolvedName,
                     address: addr == "*" ? "0.0.0.0" : addr,
                     isDevPort: isDev
                 ))
@@ -732,8 +811,10 @@ final class WorkloadsAndCleanupService {
         proc.arguments = arguments
 
         var env = ProcessInfo.processInfo.environment
-        env["LC_ALL"] = "C"
-        env["LANG"] = "C"
+        env.removeValue(forKey: "LC_ALL")
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_CTYPE"] = "UTF-8"
+        env["LC_NUMERIC"] = "C"
         proc.environment = env
 
         let pipe = Pipe()
