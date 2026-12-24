@@ -11,6 +11,8 @@ final class PrivilegedHelperManager {
 
     nonisolated static let helperDir = "/usr/local/libexec"
     nonisolated static let helperPath = "/usr/local/libexec/pulsebar-helper"
+    nonisolated static let helperVersion = "2"
+    nonisolated static let helperVersionHeader = "# PULSEBAR_HELPER_VERSION=\(helperVersion)"
     nonisolated static let sudoersPath = "/etc/sudoers.d/pulsebar"
     nonisolated static let legacyClamshellSudoersPath = "/etc/sudoers.d/pulsebar-clamshell"
 
@@ -47,11 +49,15 @@ final class PrivilegedHelperManager {
         self.isBusy = isBusy
     }
 
-    /// Zero-subprocess disk presence check (executable helper + sudoers drop-in).
+    /// Zero-subprocess disk presence & version check (executable helper with current version header + sudoers drop-in).
     nonisolated static func isInstalledOnDisk() -> Bool {
         let fm = FileManager.default
-        return fm.isExecutableFile(atPath: Self.helperPath)
-            && fm.fileExists(atPath: Self.sudoersPath)
+        guard fm.isExecutableFile(atPath: Self.helperPath),
+              fm.fileExists(atPath: Self.sudoersPath),
+              let content = try? String(contentsOfFile: Self.helperPath, encoding: .utf8) else {
+            return false
+        }
+        return content.split(whereSeparator: \.isNewline).contains(Substring(Self.helperVersionHeader))
     }
 
     // MARK: - Username Validation & Hardened Helper Script
@@ -69,7 +75,7 @@ final class PrivilegedHelperManager {
     /// Never accesses `~/.Trash` or bypasses macOS TCC.
     nonisolated static let helperScriptSource: String = """
     #!/bin/sh
-    # PULSEBAR_HELPER_VERSION=1
+    # PULSEBAR_HELPER_VERSION=\(helperVersion)
     set -eu
     PATH=/usr/bin:/bin:/usr/sbin:/sbin
     export PATH
@@ -77,14 +83,19 @@ final class PrivilegedHelperManager {
     NL='
     '
 
+    die() {
+        printf 'pulsebar-helper: %s\\n' "$1" >&2
+        exit "${2:-64}"
+    }
+
     if [ "$#" -lt 2 ]; then
-        exit 64
+        die "missing command arguments" 64
     fi
 
     case "$1" in
         clamshell)
             if [ "$#" -ne 2 ]; then
-                exit 64
+                die "clamshell requires exactly 1 argument (on|off)" 64
             fi
             case "$2" in
                 on)
@@ -94,13 +105,13 @@ final class PrivilegedHelperManager {
                     exec /usr/bin/pmset -a disablesleep 0
                     ;;
                 *)
-                    exit 64
+                    die "invalid clamshell action: $2" 64
                     ;;
             esac
             ;;
         launchctl)
             if [ "$#" -ne 5 ]; then
-                exit 64
+                die "launchctl requires 4 arguments: action domain label plist_path" 64
             fi
             action="$2"
             domain="$3"
@@ -109,7 +120,7 @@ final class PrivilegedHelperManager {
 
             case "$action" in
                 enable|disable) ;;
-                *) exit 64 ;;
+                *) die "invalid launchctl action: $action" 64 ;;
             esac
 
             case "$domain" in
@@ -117,31 +128,61 @@ final class PrivilegedHelperManager {
                 gui/*)
                     uid_part="${domain#gui/}"
                     case "$uid_part" in
-                        ""|*[!0-9]*) exit 64 ;;
+                        ""|*[!0-9]*) die "invalid gui domain: $domain" 64 ;;
                     esac
                     ;;
-                *) exit 64 ;;
+                *) die "invalid launchctl domain: $domain" 64 ;;
             esac
 
             case "$label" in
-                ""|*[!A-Za-z0-9._-]*|*..*|com.apple.*) exit 64 ;;
+                ""|*[!A-Za-z0-9._-]*|*..*|com.apple.*)
+                    die "invalid or protected label: $label" 64
+                    ;;
             esac
 
             case "$plist_path" in
-                ""|*..*|*"$NL"*) exit 64 ;;
+                ""|/*/) die "invalid plist path" 64 ;;
+                /*) ;;
+                *) die "plist path must be absolute" 64 ;;
+            esac
+            case "$plist_path" in
+                *..*|*"$NL"*) die "invalid plist path" 64 ;;
             esac
 
-            real_path=$(/bin/realpath "$plist_path" 2>/dev/null) || exit 64
-            [ -f "$real_path" ] || exit 64
+            parent_dir=$(/bin/realpath "$(/usr/bin/dirname "$plist_path")" 2>/dev/null) || die "cannot resolve plist parent directory" 64
+            case "$parent_dir" in
+                /Library/LaunchAgents|/Library/LaunchDaemons) ;;
+                *) die "plist parent directory not allowed: $parent_dir" 64 ;;
+            esac
+
+            base_name=$(/usr/bin/basename "$plist_path")
+            case "$base_name" in
+                *.plist) ;;
+                *) die "plist filename must end with .plist: $base_name" 64 ;;
+            esac
+            case "$base_name" in
+                ""|*[!A-Za-z0-9._-]*|*..*|com.apple.*)
+                    die "invalid or protected plist filename: $base_name" 64
+                    ;;
+            esac
+            stem="${base_name%.plist}"
+            [ -n "$stem" ] || die "empty plist filename stem" 64
+
+            real_path=$(/bin/realpath "$plist_path" 2>/dev/null) || die "plist file not found: $plist_path" 64
+            [ -f "$real_path" ] || die "plist target is not a regular file: $real_path" 64
 
             case "$real_path" in
-                *..*|*"$NL"*|/System/*) exit 64 ;;
-                /Library/LaunchAgents/*.plist|/Library/LaunchDaemons/*.plist) ;;
-                *) exit 64 ;;
+                ""|*..*|*"$NL"*|/System|/System/*)
+                    die "plist target path not allowed: $real_path" 64
+                    ;;
             esac
 
-            plist_label=$(/usr/libexec/PlistBuddy -c "Print :Label" "$real_path" 2>/dev/null) || exit 64
-            [ "$plist_label" = "$label" ] || exit 64
+            plist_label=$(/usr/libexec/PlistBuddy -c "Print :Label" "$real_path" 2>/dev/null || true)
+            if [ -n "$plist_label" ]; then
+                [ "$plist_label" = "$label" ] || die "plist label mismatch: expected $plist_label, got $label" 64
+            else
+                [ "$stem" = "$label" ] || die "plist missing Label key and stem mismatch: expected $stem, got $label" 64
+            fi
 
             if [ "$action" = "disable" ]; then
                 /bin/launchctl bootout "$domain" "$real_path" 2>/dev/null || true
@@ -152,11 +193,11 @@ final class PrivilegedHelperManager {
                 /bin/launchctl bootstrap "$domain" "$real_path" 2>/dev/null || true
                 exit 0
             else
-                exit 64
+                die "invalid launchctl action: $action" 64
             fi
             ;;
         *)
-            exit 64
+            die "unknown command: $1" 64
             ;;
     esac
     """

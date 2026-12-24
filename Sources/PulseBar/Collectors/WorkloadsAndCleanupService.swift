@@ -575,9 +575,13 @@ final class WorkloadsAndCleanupService {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let uid = getuid()
 
-        // Parse BOTH user and system disabled overrides (both work without sudo!)
+        // Parse user/<uid>, gui/<uid>, and system disabled overrides (all work without sudo!)
         let userDisabled = parseDisabledLabels(
             from: runSubprocess("/bin/launchctl", arguments: ["print-disabled", "user/\(uid)"], timeout: 2.0) ?? ""
+        ).union(
+            parseDisabledLabels(
+                from: runSubprocess("/bin/launchctl", arguments: ["print-disabled", "gui/\(uid)"], timeout: 2.0) ?? ""
+            )
         )
         let systemDisabled = parseDisabledLabels(
             from: runSubprocess("/bin/launchctl", arguments: ["print-disabled", "system"], timeout: 2.0) ?? ""
@@ -611,6 +615,14 @@ final class WorkloadsAndCleanupService {
                       let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                     continue
                 }
+                // Skip completely empty inert stub plists (e.g. Chrome migration empty <dict/> files that cannot run anything)
+                let hasLaunchKeys = plist["Label"] != nil
+                    || plist["Program"] != nil
+                    || plist["ProgramArguments"] != nil
+                    || plist["MachServices"] != nil
+                    || plist["BundleProgram"] != nil
+                guard !plist.isEmpty && hasLaunchKeys else { continue }
+
                 let label = (plist["Label"] as? String) ?? file.replacingOccurrences(of: ".plist", with: "")
                 let isThirdParty = !label.hasPrefix("com.apple.")
                 guard isThirdParty else { continue }
@@ -715,7 +727,8 @@ final class WorkloadsAndCleanupService {
             if res.ok {
                 return (true, enable ? "已开启 \(item.displayName)" : "已关闭 \(item.displayName)")
             }
-            return (false, res.stderr.isEmpty ? "系统操作失败" : "操作失败：\(res.stderr)")
+            let detail = res.stderr.isEmpty ? "退出码 \(res.exitCode)" : res.stderr
+            return (false, "操作失败：\(detail)")
         }
 
         let cmd = systemLaunchctlCommand(for: item, enable: enable)
@@ -754,8 +767,8 @@ final class WorkloadsAndCleanupService {
                 )
                 if res.ok {
                     succeeded += 1
-                } else if !res.stderr.isEmpty {
-                    lastErr = res.stderr
+                } else {
+                    lastErr = res.stderr.isEmpty ? "退出码 \(res.exitCode)" : res.stderr
                 }
             }
 
@@ -796,7 +809,8 @@ final class WorkloadsAndCleanupService {
         let path = item.plistPath
         // Never touch Apple system launch items
         guard !path.hasPrefix("/System/Library/") else { return false }
-        guard path.hasPrefix("/Library/LaunchAgents/") || path.hasPrefix("/Library/LaunchDaemons/") else {
+        let parentDir = (path as NSString).deletingLastPathComponent
+        guard parentDir == "/Library/LaunchAgents" || parentDir == "/Library/LaunchDaemons" else {
             return false
         }
         guard path.hasSuffix(".plist") else { return false }
