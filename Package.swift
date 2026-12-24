@@ -19,7 +19,6 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("IOBluetooth"),
-                .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("Network"),

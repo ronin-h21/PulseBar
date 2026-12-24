@@ -19,7 +19,7 @@ struct SwitchesTab: View {
                 batteryLimitCard
             }
 
-            // Row 4: Clipboard Privacy Guard (Pure RAM, Zero Disk)
+            // Row 4: Silent Clipboard Privacy Auto-Clear (Zero Content Reading, Zero Disk)
             clipboardPrivacyGuardCard
 
             // Row 5: Common System Switches
@@ -96,7 +96,7 @@ struct SwitchesTab: View {
                 sw.startScreenSaver()
             }
             utilityPill(title: "清空剪贴板", icon: "eraser.fill", color: Color(red: 0.16, green: 0.74, blue: 0.62)) {
-                sw.clearClipboard()
+                vm.clipboardGuard.clearNow()
             }
         }
     }
@@ -410,7 +410,7 @@ struct SwitchesTab: View {
         }
     }
 
-    // MARK: - Clipboard Privacy Guard Card (Pure RAM, Zero Disk)
+    // MARK: - Clipboard Privacy Guard Card (Silent Auto-Clear, Zero Content Reading)
 
     private var clipboardPrivacyGuardCard: some View {
         let cg = vm.clipboardGuard
@@ -449,7 +449,7 @@ struct SwitchesTab: View {
                     )
                 }
 
-                // Line 2: Retention pills + floating panel & clear actions (when enabled) or calm description
+                // Line 2: Retention pills + clear now button (when enabled) or concise plain description
                 if cg.isEnabled {
                     HStack(spacing: 5) {
                         HStack(spacing: 3.5) {
@@ -464,7 +464,7 @@ struct SwitchesTab: View {
                                         .font(.system(size: 9.8, weight: selected ? .semibold : .medium))
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .padding(.horizontal, 7.5)
+                                        .padding(.horizontal, 8)
                                         .padding(.vertical, 3.5)
                                         .background(
                                             Capsule().fill(selected ? accent.opacity(0.20) : Color.primary.opacity(0.06))
@@ -479,42 +479,23 @@ struct SwitchesTab: View {
                         Spacer(minLength: 4)
 
                         Button {
-                            vm.openClipboardPanel()
+                            cg.clearNow()
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "rectangle.stack")
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text("浮层")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 8.5)
-                            .padding(.vertical, 3.5)
-                            .background(accent.opacity(0.15), in: Capsule())
-                            .foregroundStyle(accent)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .help("打开临时剪贴板浮层 (⌃⌥V)")
-
-                        Button {
-                            cg.clearAll()
-                        } label: {
-                            Text("清空")
+                            Text("立即清空")
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1)
-                                .padding(.horizontal, 8.5)
+                                .padding(.horizontal, 9.5)
                                 .padding(.vertical, 3.5)
                                 .background(Color.primary.opacity(0.065), in: Capsule())
                                 .foregroundStyle(.secondary)
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(TactileCardButtonStyle())
-                        .help("立即清空系统剪贴板与内存临时记录")
+                        .help("立即清空系统剪贴板")
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 } else {
-                    Text("自动清理复制留痕，息屏或超时即焚，纯内存不落盘")
+                    Text("息屏或超时自动清空剪贴板，不记录任何复制内容")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

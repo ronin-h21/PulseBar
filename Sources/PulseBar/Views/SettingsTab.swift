@@ -13,16 +13,13 @@ struct SettingsTab: View {
             // Card 2: Minimal 2-Line Menu Bar Icon Hider (~58pt)
             menuBarHiderCard
 
-            // Card 3: Global Hotkeys
-            globalHotkeysCard
-
-            // Card 4: Proactive Health Alerts (Compact 2-Line Card)
+            // Card 3: Proactive Health Alerts (Compact 2-Line Card)
             healthAlertsCard
 
-            // Card 5: General Settings (Pro View, Appearance, Polling, Login)
+            // Card 4: General Settings (Pro View, Appearance, Polling, Login)
             systemPreferencesCard
 
-            // Card 6: Device Profile + Resource Footprint + Diagnostics
+            // Card 5: Device Profile + Resource Footprint + Diagnostics
             aboutAndDiagnosticsCard
         }
     }
@@ -254,79 +251,7 @@ struct SettingsTab: View {
         }
     }
 
-    // MARK: - Card 3: Global Hotkeys
-
-    private var globalHotkeysCard: some View {
-        let allActions = Array(GlobalHotkeyAction.allCases)
-        let pairedCount = (allActions.count / 2) * 2
-        let pairedActions = Array(allActions.prefix(pairedCount))
-        let trailingAction: GlobalHotkeyAction? = (allActions.count % 2 == 1) ? allActions.last : nil
-
-        return GlassCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
-                    Label("全局快捷键", systemImage: "command.square")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    PulseSwitch(isOn: $vm.globalHotkeysEnabled)
-                }
-
-                VStack(spacing: 6) {
-                    LazyVGrid(
-                        columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)],
-                        spacing: 6
-                    ) {
-                        ForEach(pairedActions) { action in
-                            hotkeyBadgeRow(action)
-                        }
-                    }
-
-                    if let last = trailingAction {
-                        hotkeyBadgeRow(last)
-                    }
-                }
-                .opacity(vm.globalHotkeysEnabled ? 1.0 : 0.55)
-            }
-        }
-    }
-
-    private func hotkeyBadgeRow(_ action: GlobalHotkeyAction) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: action.icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(vm.globalHotkeysEnabled ? Color.accentColor : .secondary)
-                .frame(width: 14)
-            Text(action.title)
-                .font(.system(size: 10.3, weight: .medium))
-                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .secondary)
-                .lineLimit(1)
-            Spacer(minLength: 2)
-            Text(action.shortcutBadge)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .tertiary)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.primary.opacity(0.075))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
-                )
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5.5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
-        )
-    }
-
-    // MARK: - Card 4: Proactive Health Alerts (Compact 2-Line Card)
+    // MARK: - Card 3: Proactive Health Alerts (Compact 2-Line Card)
 
     private var healthAlertsCard: some View {
         let alerts = vm.healthAlerts

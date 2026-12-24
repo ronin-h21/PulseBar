@@ -36,10 +36,9 @@ final class PulseViewModel {
     var cleanupTargets: [CleanupTarget] = []
     var launchItems: [BackgroundLaunchItem] = []
 
-    // Native System Switches, Battery Charge Limiter, Global Hotkeys, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
+    // Native System Switches, Battery Charge Limiter, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
     let switches = SwitchController()
     let batteryLimit = BatteryChargeController()
-    let hotkeys = GlobalHotkeyManager()
     let updater = AppUpdateController()
     let healthAlerts = HealthAlertManager()
     let clipboardGuard = ClipboardPrivacyGuard()
@@ -184,12 +183,6 @@ final class PulseViewModel {
             UserDefaults.standard.set(showProMetrics, forKey: "PulseBar.showProMetrics")
         }
     }
-    var globalHotkeysEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(globalHotkeysEnabled, forKey: "PulseBar.globalHotkeysEnabled")
-            hotkeys.setEnabled(globalHotkeysEnabled)
-        }
-    }
     var menuBarConfig: MenuBarRenderer.Config {
         MenuBarRenderer.Config(
             minimalMode: menuBarMinimalMode,
@@ -269,11 +262,6 @@ final class PulseViewModel {
     var onClosePopover: (() -> Void)? = nil {
         didSet { switches.onClosePopover = onClosePopover }
     }
-    var onToggleClipboardPanel: (() -> Void)? = nil
-
-    func openClipboardPanel() {
-        onToggleClipboardPanel?()
-    }
 
     // Internal Collectors
     private let sysCollector = SystemMetricsCollector()
@@ -316,7 +304,6 @@ final class PulseViewModel {
         self.showTempInMenuBar = defaults.object(forKey: "PulseBar.showTempInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showTempInMenuBar") : false
         self.showBatInMenuBar = defaults.object(forKey: "PulseBar.showBatInMenuBar") != nil ? defaults.bool(forKey: "PulseBar.showBatInMenuBar") : false
         self.showProMetrics = defaults.object(forKey: "PulseBar.showProMetrics") != nil ? defaults.bool(forKey: "PulseBar.showProMetrics") : false
-        self.globalHotkeysEnabled = defaults.object(forKey: "PulseBar.globalHotkeysEnabled") != nil ? defaults.bool(forKey: "PulseBar.globalHotkeysEnabled") : true
 
         if UserDefaults.standard.object(forKey: "PulseBar.pauseOnSleep") != nil {
             self.pauseOnSleep = UserDefaults.standard.bool(forKey: "PulseBar.pauseOnSleep")
@@ -363,12 +350,6 @@ final class PulseViewModel {
         }
         self.clipboardGuard.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
-        }
-        self.hotkeys.onTrigger = { [weak self] action in
-            self?.handleGlobalHotkey(action)
-        }
-        if self.globalHotkeysEnabled {
-            self.hotkeys.setEnabled(true)
         }
 
         observeSleepNotifications()
@@ -940,23 +921,6 @@ final class PulseViewModel {
             }
         } else {
             showToast("无法关闭 \(entry.name)（可能需要手动退出）", icon: "exclamationmark.triangle.fill", isError: true)
-        }
-    }
-
-    // MARK: - Global Hotkeys, Ports, Network & Diagnostics Helpers
-
-    private func handleGlobalHotkey(_ action: GlobalHotkeyAction) {
-        switch action {
-        case .toggleMicMute:
-            switches.toggle(.muteMic)
-        case .toggleKeepAwake:
-            switches.toggle(.keepAwake)
-        case .toggleHideDesktop:
-            switches.toggle(.hideDesktop)
-        case .cleanScreen:
-            switches.triggerScene(.cleanScreen)
-        case .clipboardGuard:
-            onToggleClipboardPanel?()
         }
     }
 

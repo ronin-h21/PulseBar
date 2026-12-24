@@ -59,7 +59,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var statusItem: NSStatusItem!
     private var barHider: MenuBarHiderController!
     private var cardPanel: FloatingCardPanel?
-    private let clipboardPanel = ClipboardGuardPanelController()
     private var vm: PulseViewModel!
     private var eventMonitor: Any?
     private var isClosingCard: Bool = false
@@ -141,17 +140,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
         vm.onClosePopover = { [weak self] in
             self?.closeCard()
         }
-        vm.onToggleClipboardPanel = { [weak self] in
-            guard let self else { return }
-            self.closeCard(immediate: true)
-            self.clipboardPanel.toggle(guardModel: self.vm.clipboardGuard, appearance: self.vm.appearanceMode)
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        clipboardPanel.close()
         closeCard(immediate: true)
-        vm?.hotkeys.unregisterAll()
         vm?.batteryLimit.restoreChargingOnQuit()
     }
 
@@ -256,9 +248,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     private func openCard(relativeTo button: NSStatusBarButton) {
         if cardPanel != nil {
             closeCard(immediate: true)
-        }
-        if clipboardPanel.isVisible {
-            clipboardPanel.close()
         }
 
         let targetFrame = computeCardTargetFrame(relativeTo: button)
@@ -422,7 +411,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
         cleanScreenItem.target = self
         menu.addItem(cleanScreenItem)
 
-        let clipboardGuardItem = NSMenuItem(title: "剪贴板隐私保护  ⌃⌥V", action: #selector(menuToggleClipboardPanel), keyEquivalent: "")
+        let clipboardGuardItem = NSMenuItem(title: "剪贴板隐私保护", action: #selector(menuToggleClipboardGuard), keyEquivalent: "")
         clipboardGuardItem.target = self
         clipboardGuardItem.state = vm.clipboardGuard.isEnabled ? .on : .off
         menu.addItem(clipboardGuardItem)
@@ -470,7 +459,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     @objc private func menuTriggerPresentation() { vm.switches.triggerScene(.presentation) }
     @objc private func menuTriggerCleanScreen() { vm.switches.triggerScene(.cleanScreen) }
-    @objc private func menuToggleClipboardPanel() { vm.openClipboardPanel() }
+    @objc private func menuToggleClipboardGuard() { vm.clipboardGuard.isEnabled.toggle() }
     @objc private func menuLockScreen() { vm.switches.lockScreen() }
     @objc private func menuCheckForUpdates() {
         if let btn = statusItem.button {
@@ -598,6 +587,13 @@ private enum PreviewDumper {
         ]
 
         // Standard mode (showProMetrics = false) across all 5 tabs in dark mode
+        // Preserve user's real ClipboardPrivacyGuard defaults while rendering representative enabled state
+        let defaults = UserDefaults.standard
+        let savedClipboardEnabled = defaults.object(forKey: "PulseBar.clipboardGuard.isEnabled")
+        let savedClipboardRetention = defaults.object(forKey: "PulseBar.clipboardGuard.retention")
+        vm.clipboardGuard.isEnabled = true
+        vm.clipboardGuard.retention = .min15
+
         vm.showProMetrics = false
         vm.appearanceMode = .dark
         for tab in DashboardTab.allCases {
@@ -606,51 +602,6 @@ private enum PreviewDumper {
                 .environment(\.colorScheme, .dark)
                 .background(Color(red: 0.12, green: 0.13, blue: 0.16))
             saveView(darkView, to: "\(dir)/v2_dark_\(tab.rawValue).png")
-        }
-
-        // v2.4.0 Clipboard Privacy Guard floating panel preview (3 realistic temporary items, preserving real pasteboard & defaults)
-        do {
-            let defaults = UserDefaults.standard
-            let savedEnabled = defaults.object(forKey: "PulseBar.clipboardGuard.isEnabled")
-            let savedRetention = defaults.object(forKey: "PulseBar.clipboardGuard.retention")
-            let savedClearOnLock = defaults.object(forKey: "PulseBar.clipboardGuard.clearOnLock")
-            let savedPasteboardText = NSPasteboard.general.string(forType: .string)
-
-            let previewGuard = ClipboardPrivacyGuard()
-            previewGuard.isEnabled = true
-            previewGuard.retention = .min15
-            previewGuard.clearOnLock = true
-            previewGuard.copyItem(ClipboardTempItem(
-                text: "ssh -i ~/.ssh/prod_ed25519 deploy@10.24.8.12",
-                preview: "ssh -i ~/.ssh/prod_ed25519 deploy@10.24.8.12",
-                sourceAppName: "Terminal"
-            ))
-            previewGuard.copyItem(ClipboardTempItem(
-                text: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.4.0",
-                preview: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.4.0",
-                sourceAppName: "Safari"
-            ))
-            previewGuard.copyItem(ClipboardTempItem(
-                text: "PulseBar v2.4.0 浮卡交互 · 应用彻底卸载 · 1秒网络体检 · 剪贴板即焚",
-                preview: "PulseBar v2.4.0 浮卡交互 · 应用彻底卸载 · 1秒网络体检 · 剪贴板即焚",
-                sourceAppName: "备忘录"
-            ))
-
-            let guardPreview = ClipboardGuardPanelView(guardModel: previewGuard, appearance: .dark, useScrollView: false)
-                .padding(12)
-                .environment(\.colorScheme, .dark)
-                .background(Color(red: 0.06, green: 0.07, blue: 0.09))
-            saveView(guardPreview, to: "\(dir)/v24_clipboard_guard_dark.png")
-
-            // Restore pasteboard & UserDefaults cleanly
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            if let prev = savedPasteboardText {
-                pb.setString(prev, forType: .string)
-            }
-            if let v = savedEnabled { defaults.set(v, forKey: "PulseBar.clipboardGuard.isEnabled") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.isEnabled") }
-            if let v = savedRetention { defaults.set(v, forKey: "PulseBar.clipboardGuard.retention") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.retention") }
-            if let v = savedClearOnLock { defaults.set(v, forKey: "PulseBar.clipboardGuard.clearOnLock") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.clearOnLock") }
         }
 
         // Menu Bar styles preview (CoreText optical baseline alignment verification)
@@ -776,6 +727,18 @@ private enum PreviewDumper {
             .environment(\.colorScheme, .light)
             .background(Color(red: 0.93, green: 0.94, blue: 0.96))
         saveView(lightSwitches, to: "\(dir)/v4_light_开关.png")
+
+        // Restore user's real ClipboardPrivacyGuard defaults
+        if let v = savedClipboardEnabled {
+            defaults.set(v, forKey: "PulseBar.clipboardGuard.isEnabled")
+        } else {
+            defaults.removeObject(forKey: "PulseBar.clipboardGuard.isEnabled")
+        }
+        if let v = savedClipboardRetention {
+            defaults.set(v, forKey: "PulseBar.clipboardGuard.retention")
+        } else {
+            defaults.removeObject(forKey: "PulseBar.clipboardGuard.retention")
+        }
     }
 
     private static func saveView<V: View>(_ view: V, to path: String) {
