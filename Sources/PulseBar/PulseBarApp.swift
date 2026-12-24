@@ -29,15 +29,40 @@ enum PulseBarMain {
     }
 }
 
-// MARK: - Status Bar Controller (Single Reused NSPopover + Explicit Memory Relief)
+// MARK: - Key-Capable Borderless Floating Card NSPanel (Replaces NSPopover to avoid macOS 27 Liquid Glass graphics bloat)
+
+private final class FloatingCardPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // ESC
+            onEscape?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+// MARK: - Status Bar Controller (Borderless Floating Card NSPanel + Zero-Leak Memory Relief)
 
 @MainActor
-final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let cardSize = NSSize(width: 448, height: 596)
+
     private var statusItem: NSStatusItem!
     private var barHider: MenuBarHiderController!
-    private var popover: NSPopover?
+    private var cardPanel: FloatingCardPanel?
+    private let clipboardPanel = ClipboardGuardPanelController()
     private var vm: PulseViewModel!
     private var eventMonitor: Any?
+    private var isClosingCard: Bool = false
     private var lastRenderKey: String = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -76,7 +101,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
         barHider.onOpenSettingsRequested = { [weak self] in
             guard let self, let btn = self.statusItem.button else { return }
             self.vm.selectedTab = .settings
-            self.openPopover(relativeTo: btn)
+            self.openCard(relativeTo: btn)
         }
         barHider.onNotice = { [weak self] msg, icon, isErr in
             self?.vm.showToast(msg, icon: icon, isError: isErr)
@@ -92,7 +117,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
             self?.refreshStatusBarImage()
         }
         vm.onAppearanceChange = { [weak self] mode in
-            self?.popover?.appearance = mode.nsAppearance
+            self?.cardPanel?.appearance = mode.nsAppearance
         }
         vm.onBarHiderConfigChange = { [weak self] enabled, autoSec in
             guard let self else { return }
@@ -114,11 +139,18 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
             self?.barHider.diagnosticSummary ?? "nil"
         }
         vm.onClosePopover = { [weak self] in
-            self?.closePopover()
+            self?.closeCard()
+        }
+        vm.onToggleClipboardPanel = { [weak self] in
+            guard let self else { return }
+            self.closeCard(immediate: true)
+            self.clipboardPanel.toggle(guardModel: self.vm.clipboardGuard, appearance: self.vm.appearanceMode)
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        clipboardPanel.close()
+        closeCard(immediate: true)
         vm?.hotkeys.unregisterAll()
         vm?.batteryLimit.restoreChargingOnQuit()
     }
@@ -170,80 +202,184 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else {
-            togglePopover(relativeTo: sender)
+            toggleCard(relativeTo: sender)
             return
         }
         if event.type == .rightMouseUp {
             showContextMenu(relativeTo: sender)
         } else {
-            togglePopover(relativeTo: sender)
+            toggleCard(relativeTo: sender)
         }
     }
 
-    private func togglePopover(relativeTo button: NSStatusBarButton) {
-        if let existing = popover, existing.isShown {
-            closePopover()
+    private func toggleCard(relativeTo button: NSStatusBarButton) {
+        if let existing = cardPanel, existing.isVisible, !isClosingCard {
+            closeCard()
         } else {
-            openPopover(relativeTo: button)
+            openCard(relativeTo: button)
         }
     }
 
-    private func openPopover(relativeTo button: NSStatusBarButton) {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
+    private func computeCardTargetFrame(relativeTo button: NSStatusBarButton) -> NSRect {
+        let size = Self.cardSize
+        guard let buttonWindow = button.window else {
+            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let x = visible.maxX - size.width - 10
+            let y = visible.maxY - size.height - 6
+            return NSRect(x: round(x), y: round(y), width: size.width, height: size.height)
         }
 
-        // Reuse single NSPopover instance to prevent macOS 26 Liquid Glass IOSurface accumulation
-        let pop: NSPopover
-        if let existing = popover {
-            pop = existing
-        } else {
-            let created = NSPopover()
-            created.contentSize = NSSize(width: 448, height: 596)
-            created.behavior = .transient
-            created.animates = true
-            created.delegate = self
-            created.contentViewController = NSHostingController(rootView: PopoverRootView(vm: vm))
-            self.popover = created
-            pop = created
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        let buttonFrame = buttonWindow.convertToScreen(rectInWindow)
+        let screen = buttonWindow.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(buttonFrame) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minX = visible.minX + 10
+        let maxX = max(minX, visible.maxX - size.width - 10)
+        let idealX = buttonFrame.midX - size.width * 0.5
+        let clampedX = min(max(idealX, minX), maxX)
+
+        let idealY = buttonFrame.minY - 6 - size.height
+        let clampedY = max(visible.minY + 10, idealY)
+
+        return NSRect(x: round(clampedX), y: round(clampedY), width: size.width, height: size.height)
+    }
+
+    private func statusButtonScreenFrame() -> NSRect? {
+        guard let button = statusItem.button, let win = button.window else { return nil }
+        return win.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    private func openCard(relativeTo button: NSStatusBarButton) {
+        if cardPanel != nil {
+            closeCard(immediate: true)
         }
-        pop.appearance = vm.appearanceMode.nsAppearance
+        if clipboardPanel.isVisible {
+            clipboardPanel.close()
+        }
+
+        let targetFrame = computeCardTargetFrame(relativeTo: button)
+        let startFrame = NSRect(
+            x: targetFrame.origin.x,
+            y: targetFrame.origin.y + 6,
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
+
+        let panel = FloatingCardPanel(
+            contentRect: startFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovable = false
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.appearance = vm.appearanceMode.nsAppearance
+        panel.delegate = self
+        panel.alphaValue = 0.0
+        panel.onEscape = { [weak self] in
+            self?.closeCard()
+        }
+
         vm.onPopoverOpened()
 
+        let hosting = NSHostingController(rootView: PopoverRootView(vm: vm))
+        hosting.sizingOptions = []
+        hosting.view.frame = NSRect(origin: .zero, size: Self.cardSize)
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentViewController = hosting
+        panel.setFrame(startFrame, display: false)
+        panel.invalidateShadow()
+
+        self.cardPanel = panel
+        self.isClosingCard = false
+
         NSApp.activate(ignoringOtherApps: true)
-        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        pop.contentViewController?.view.window?.makeKey()
+        panel.makeKeyAndOrderFront(nil)
+
+        // Tactile Card Draw-In Animation (alpha 0 -> 1, y: targetY + 6 -> targetY)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1.0
+            panel.animator().setFrame(targetFrame, display: true)
+        }
 
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                self?.closePopover()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let btnFrame = self.statusButtonScreenFrame(),
+                   NSMouseInRect(NSEvent.mouseLocation, btnFrame, false) {
+                    return
+                }
+                self.closeCard()
             }
         }
     }
 
-    private func closePopover() {
-        popover?.performClose(nil)
-    }
+    private func closeCard(immediate: Bool = false) {
+        guard let panel = cardPanel else { return }
+        if isClosingCard && !immediate { return }
+        isClosingCard = true
 
-    func popoverDidClose(_ notification: Notification) {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
         }
+
+        panel.delegate = nil
+        panel.onEscape = nil
         vm.onPopoverClosed()
 
-        // Keep the single reused NSPopover alive (recreating NSPopover leaks ~40 MB of Liquid Glass IOSurface per cycle on macOS 26/27)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            CATransaction.flush()
-            malloc_zone_pressure_relief(nil, 0)
+        let teardown: @MainActor () -> Void = { [weak self] in
+            panel.orderOut(nil)
+            panel.contentViewController = nil
+            panel.close()
+            if self?.cardPanel === panel {
+                self?.cardPanel = nil
+                self?.isClosingCard = false
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                CATransaction.flush()
+                malloc_zone_pressure_relief(nil, 0)
+            }
         }
+
+        if immediate {
+            teardown()
+        } else {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().alphaValue = 0.0
+            }, completionHandler: {
+                Task { @MainActor in
+                    teardown()
+                }
+            })
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let resigned = notification.object as? NSWindow, resigned === cardPanel else { return }
+        closeCard()
     }
 
     // MARK: - Right-Click Context Menu
 
     private func showContextMenu(relativeTo button: NSStatusBarButton) {
-        closePopover()
+        closeCard(immediate: true)
         vm.switches.syncAllStates(includeBluetooth: false)
         let menu = NSMenu()
 
@@ -285,6 +421,11 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
         let cleanScreenItem = NSMenuItem(title: "清洁锁屏模式", action: #selector(menuTriggerCleanScreen), keyEquivalent: "")
         cleanScreenItem.target = self
         menu.addItem(cleanScreenItem)
+
+        let clipboardGuardItem = NSMenuItem(title: "剪贴板隐私保护  ⌃⌥V", action: #selector(menuToggleClipboardPanel), keyEquivalent: "")
+        clipboardGuardItem.target = self
+        clipboardGuardItem.state = vm.clipboardGuard.isEnabled ? .on : .off
+        menu.addItem(clipboardGuardItem)
 
         let lockItem = NSMenuItem(title: "立即锁屏", action: #selector(menuLockScreen), keyEquivalent: "")
         lockItem.target = self
@@ -329,11 +470,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
     @objc private func menuTriggerPresentation() { vm.switches.triggerScene(.presentation) }
     @objc private func menuTriggerCleanScreen() { vm.switches.triggerScene(.cleanScreen) }
+    @objc private func menuToggleClipboardPanel() { vm.openClipboardPanel() }
     @objc private func menuLockScreen() { vm.switches.lockScreen() }
     @objc private func menuCheckForUpdates() {
         if let btn = statusItem.button {
             vm.selectedTab = .settings
-            openPopover(relativeTo: btn)
+            openCard(relativeTo: btn)
         }
         vm.updater.checkForUpdates(silent: false)
     }
@@ -436,6 +578,24 @@ private enum PreviewDumper {
             BluetoothAudioDevice(id: "aa:bb:cc", name: "AirPods Pro", isConnected: true, isAudio: true),
             BluetoothAudioDevice(id: "dd:ee:ff", name: "WH-1000XM5", isConnected: false, isAudio: true)
         ]
+        vm.networkHealthReport = NetworkHealthReport(
+            wifiRSSI: -46,
+            wifiNoise: -91,
+            wifiLinkMbps: 866,
+            wifiQualityLabel: "极佳",
+            internetLatencyMs: 14,
+            proxyActive: true,
+            verdictTitle: "网络通畅",
+            verdictDetail: "Wi-Fi 极佳 (-46 dBm) · 延迟 14ms · 代理",
+            health: .healthy,
+            checkedAt: Date()
+        )
+        vm.installedApps = [
+            InstalledAppEntry(name: "Docker", bundleID: "com.docker.docker", version: "4.36.0", appPath: "/Applications/Docker.app", appSizeBytes: 1_920_000_000),
+            InstalledAppEntry(name: "UTM", bundleID: "com.utmapp.UTM", version: "4.6.3", appPath: "/Applications/UTM.app", appSizeBytes: 842_000_000),
+            InstalledAppEntry(name: "Telegram", bundleID: "ru.keepcoder.Telegram", version: "11.5", appPath: "/Applications/Telegram.app", appSizeBytes: 318_000_000),
+            InstalledAppEntry(name: "Arc", bundleID: "company.thebrowser.Browser", version: "1.72.0", appPath: "/Applications/Arc.app", appSizeBytes: 512_000_000)
+        ]
 
         // Standard mode (showProMetrics = false) across all 5 tabs in dark mode
         vm.showProMetrics = false
@@ -446,6 +606,51 @@ private enum PreviewDumper {
                 .environment(\.colorScheme, .dark)
                 .background(Color(red: 0.12, green: 0.13, blue: 0.16))
             saveView(darkView, to: "\(dir)/v2_dark_\(tab.rawValue).png")
+        }
+
+        // v2.4.0 Clipboard Privacy Guard floating panel preview (3 realistic temporary items, preserving real pasteboard & defaults)
+        do {
+            let defaults = UserDefaults.standard
+            let savedEnabled = defaults.object(forKey: "PulseBar.clipboardGuard.isEnabled")
+            let savedRetention = defaults.object(forKey: "PulseBar.clipboardGuard.retention")
+            let savedClearOnLock = defaults.object(forKey: "PulseBar.clipboardGuard.clearOnLock")
+            let savedPasteboardText = NSPasteboard.general.string(forType: .string)
+
+            let previewGuard = ClipboardPrivacyGuard()
+            previewGuard.isEnabled = true
+            previewGuard.retention = .min15
+            previewGuard.clearOnLock = true
+            previewGuard.copyItem(ClipboardTempItem(
+                text: "ssh -i ~/.ssh/prod_ed25519 deploy@10.24.8.12",
+                preview: "ssh -i ~/.ssh/prod_ed25519 deploy@10.24.8.12",
+                sourceAppName: "Terminal"
+            ))
+            previewGuard.copyItem(ClipboardTempItem(
+                text: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.4.0",
+                preview: "https://github.com/ronin-h21/PulseBar/releases/tag/v2.4.0",
+                sourceAppName: "Safari"
+            ))
+            previewGuard.copyItem(ClipboardTempItem(
+                text: "PulseBar v2.4.0 浮卡交互 · 应用彻底卸载 · 1秒网络体检 · 剪贴板即焚",
+                preview: "PulseBar v2.4.0 浮卡交互 · 应用彻底卸载 · 1秒网络体检 · 剪贴板即焚",
+                sourceAppName: "备忘录"
+            ))
+
+            let guardPreview = ClipboardGuardPanelView(guardModel: previewGuard, appearance: .dark, useScrollView: false)
+                .padding(12)
+                .environment(\.colorScheme, .dark)
+                .background(Color(red: 0.06, green: 0.07, blue: 0.09))
+            saveView(guardPreview, to: "\(dir)/v24_clipboard_guard_dark.png")
+
+            // Restore pasteboard & UserDefaults cleanly
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if let prev = savedPasteboardText {
+                pb.setString(prev, forType: .string)
+            }
+            if let v = savedEnabled { defaults.set(v, forKey: "PulseBar.clipboardGuard.isEnabled") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.isEnabled") }
+            if let v = savedRetention { defaults.set(v, forKey: "PulseBar.clipboardGuard.retention") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.retention") }
+            if let v = savedClearOnLock { defaults.set(v, forKey: "PulseBar.clipboardGuard.clearOnLock") } else { defaults.removeObject(forKey: "PulseBar.clipboardGuard.clearOnLock") }
         }
 
         // Menu Bar styles preview (CoreText optical baseline alignment verification)

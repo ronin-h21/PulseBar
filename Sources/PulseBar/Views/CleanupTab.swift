@@ -1,24 +1,496 @@
 import SwiftUI
 
+private enum CleanupSection: String, CaseIterable, Identifiable {
+    case caches = "缓存清理"
+    case uninstaller = "应用卸载"
+    case startup = "开机自启"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .caches: return "sparkles"
+        case .uninstaller: return "trash"
+        case .startup: return "bolt.shield"
+        }
+    }
+}
+
 struct CleanupTab: View {
     @Bindable var vm: PulseViewModel
+    @State private var activeSection: CleanupSection = .caches
 
     var body: some View {
         VStack(spacing: 10) {
-            // Hero Reclaim Summary Card
-            reclaimHeroCard
+            // Crisp 3-Segment Section Selector
+            cleanupSectionPicker
 
-            // Quick Memory Reclaim (AI Models)
-            if !vm.ollamaModels.isEmpty {
-                ollamaQuickReclaimCard
+            // Calm, Focused Single-Section Deck
+            switch activeSection {
+            case .caches:
+                VStack(spacing: 10) {
+                    reclaimHeroCard
+
+                    if !vm.ollamaModels.isEmpty {
+                        ollamaQuickReclaimCard
+                    }
+
+                    diskCleanupCard
+                }
+
+            case .uninstaller:
+                appUninstallerSection
+                    .onAppear {
+                        vm.loadInstalledAppsIfNeeded(force: false)
+                    }
+
+            case .startup:
+                launchItemsAuditCard
             }
-
-            // Disk & Cache Safe Cleanup List
-            diskCleanupCard
-
-            // Startup & Background Items Audit (Direct Native Toggle + Batch Disable)
-            launchItemsAuditCard
         }
+    }
+
+    // MARK: - 3-Segment Pill Selector
+
+    private var cleanupSectionPicker: some View {
+        HStack(spacing: 3) {
+            ForEach(CleanupSection.allCases) { section in
+                let isSelected = (activeSection == section)
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                        activeSection = section
+                    }
+                    if section == .uninstaller {
+                        vm.loadInstalledAppsIfNeeded(force: false)
+                    }
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: section.icon)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(section.rawValue)
+                            .font(.system(size: 10.8, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                        if section == .startup && vm.redundantLaunchItemCount > 0 {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? Color.accentColor.opacity(0.35) : Color.clear,
+                                lineWidth: 0.75
+                            )
+                    )
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactileCardButtonStyle())
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .fill(Color.primary.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6)
+        )
+    }
+
+    // MARK: - App Uninstaller Section (Feature A)
+
+    private var appUninstallerSection: some View {
+        ZStack {
+            if let selectedApp = vm.selectedUninstallApp {
+                leftoverInspectionCard(for: selectedApp)
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .move(edge: .trailing).combined(with: .opacity)
+                        )
+                    )
+            } else {
+                installedAppsListCard
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .leading).combined(with: .opacity),
+                            removal: .move(edge: .leading).combined(with: .opacity)
+                        )
+                    )
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: vm.selectedUninstallApp?.id)
+    }
+
+    private var installedAppsListCard: some View {
+        GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Label("已安装应用", systemImage: "square.grid.2x2")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    if !vm.installedApps.isEmpty {
+                        Text("\(vm.installedApps.count)")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    Spacer()
+                    Button {
+                        vm.loadInstalledAppsIfNeeded(force: true)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if vm.isScanningApps {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 10, height: 10)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            Text(vm.isScanningApps ? "扫描中" : "刷新")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .disabled(vm.isScanningApps)
+                }
+
+                Text("安全排查 ~/Library 关联残留，移除时统一送入废纸篓可随时恢复")
+                    .font(.system(size: 9.8))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+
+                if vm.isScanningApps && vm.installedApps.isEmpty {
+                    HStack(spacing: 7) {
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                        Text("正在扫描已安装应用...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.vertical, 18)
+                } else if vm.installedApps.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Text("未发现可卸载的第三方应用")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 18)
+                } else {
+                    VStack(spacing: 2) {
+                        ForEach(Array(vm.installedApps.enumerated()), id: \.element.id) { idx, app in
+                            HStack(spacing: 9) {
+                                Image(nsImage: vm.appIconForUninstaller(app.appPath))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: 22, height: 22)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(app.name)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                    HStack(spacing: 4) {
+                                        if !app.version.isEmpty {
+                                            Text("v\(app.version)")
+                                            Text("·").foregroundStyle(.tertiary)
+                                        }
+                                        Text(Formatters.diskBytes(app.appSizeBytes))
+                                            .monospacedDigit()
+                                    }
+                                    .font(.system(size: 9.6))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                        vm.selectAppForUninstall(app)
+                                    }
+                                } label: {
+                                    Text("查看残留")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 8.5)
+                                        .padding(.vertical, 4)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
+                            .padding(.vertical, 3.5)
+
+                            if idx < vm.installedApps.count - 1 {
+                                Divider()
+                                    .opacity(0.24)
+                                    .padding(.leading, 31)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func leftoverInspectionCard(for app: InstalledAppEntry) -> some View {
+        let selectedLeftovers = vm.uninstallLeftovers.filter(\.isSelected)
+        let leftoverBytes = selectedLeftovers.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        let totalReclaimBytes = app.appSizeBytes + leftoverBytes
+
+        return GlassCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Header: Back + title
+                HStack(spacing: 6) {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            vm.cancelUninstallSelection()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("返回")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.primary.opacity(0.065), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .disabled(vm.isUninstallingApp)
+
+                    Spacer()
+
+                    Text("残留检查")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                // Selected App Summary Strip
+                HStack(spacing: 10) {
+                    Image(nsImage: vm.appIconForUninstaller(app.appPath))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(app.name)
+                                .font(.system(size: 12.5, weight: .bold))
+                                .lineLimit(1)
+                            if !app.version.isEmpty {
+                                Text("v\(app.version)")
+                                    .font(.system(size: 9.8))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Text(vm.showProMetrics && !app.bundleID.isEmpty ? app.bundleID : abbreviateHomePath(app.appPath))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(Formatters.diskBytes(app.appSizeBytes))
+                            .font(.system(size: 11.2, weight: .semibold))
+                            .monospacedDigit()
+                        Text("应用本体")
+                            .font(.system(size: 9.2))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                        .fill(Color.primary.opacity(0.045))
+                )
+
+                // Matched ~/Library Leftovers
+                if vm.isScanningLeftovers {
+                    HStack(spacing: 7) {
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                        Text("正在检索 ~/Library 关联残留...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.vertical, 14)
+                } else if vm.uninstallLeftovers.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.green)
+                        Text("未发现残留，仅移除应用本体")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("关联残留（已选 \(selectedLeftovers.count)/\(vm.uninstallLeftovers.count) 项）")
+                                .font(.system(size: 10.2, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(Formatters.diskBytes(leftoverBytes))
+                                .font(.system(size: 10.2, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+
+                        VStack(spacing: 3) {
+                            ForEach(vm.uninstallLeftovers) { item in
+                                Button {
+                                    vm.toggleUninstallLeftover(item)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: item.isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(item.isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
+
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            HStack(spacing: 5) {
+                                                Text((item.path as NSString).lastPathComponent)
+                                                    .font(.system(size: 10.8, weight: .medium))
+                                                    .foregroundStyle(item.isSelected ? .primary : .secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Text(item.category)
+                                                    .font(.system(size: 8.8, weight: .semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                            }
+                                            Text(abbreviateHomePath(item.path))
+                                                .font(.system(size: 9.2))
+                                                .foregroundStyle(.tertiary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+
+                                        Spacer(minLength: 4)
+
+                                        Text(Formatters.diskBytes(item.sizeBytes))
+                                            .font(.system(size: 10.4, weight: .semibold))
+                                            .foregroundStyle(item.isSelected ? .primary : .tertiary)
+                                            .monospacedDigit()
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                            .fill(item.isSelected ? Color.primary.opacity(0.04) : Color.clear)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isUninstallingApp)
+                            }
+                        }
+                    }
+                }
+
+                Divider().opacity(0.32)
+
+                // Footer: Total Reclaimable Size + Trash Primary Button
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("预计释放空间")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                        Text(Formatters.diskBytes(totalReclaimBytes))
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        vm.executeUninstallSelectedApp()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if vm.isUninstallingApp {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 11, height: 11)
+                                Text("移除中...")
+                            } else {
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 10))
+                                Text("移入废纸篓（可恢复）")
+                            }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.94, green: 0.29, blue: 0.26),
+                                    Color(red: 0.84, green: 0.21, blue: 0.20)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .disabled(vm.isUninstallingApp || vm.isScanningLeftovers)
+                    .opacity((vm.isUninstallingApp || vm.isScanningLeftovers) ? 0.55 : 1.0)
+                }
+            }
+        }
+    }
+
+    private func abbreviateHomePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
     }
 
     // MARK: - Hero Reclaim Card
@@ -83,7 +555,7 @@ struct CleanupTab: View {
                         )
                         .foregroundStyle(.white)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                     .opacity((vm.isScanningCleanup || vm.totalReclaimableDiskBytes == 0) ? 0.45 : 1.0)
                     .disabled(vm.isScanningCleanup || vm.totalReclaimableDiskBytes == 0)
 
@@ -213,7 +685,7 @@ struct CleanupTab: View {
                                         .background(Color.orange.opacity(0.16), in: Capsule())
                                         .foregroundStyle(.orange)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileCardButtonStyle())
                             } else {
                                 Text(Formatters.diskBytes(target.sizeBytes))
                                     .font(.system(size: 11, weight: .semibold))
@@ -241,7 +713,7 @@ struct CleanupTab: View {
                                             .foregroundStyle(target.sizeBytes > 0 ? Color.accentColor : .secondary)
                                     }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileCardButtonStyle())
                                 .disabled(target.sizeBytes == 0 || target.isCleaning)
                             }
                         }
@@ -307,7 +779,7 @@ struct CleanupTab: View {
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(.orange)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileCardButtonStyle())
                         .disabled(vm.isBatchDisablingLaunchItems || vm.busyLaunchItemID != nil)
                     }
                 }

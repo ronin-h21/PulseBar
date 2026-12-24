@@ -20,47 +20,64 @@ struct OverviewTab: View {
 
                 // Row 2: CPU & Memory (138pt)
                 HStack(spacing: 10) {
-                    cpuCard
-                        .onTapGesture {
-                            vm.processSortMode = .cpu
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                vm.selectedTab = .workloads
-                            }
+                    Button {
+                        vm.processSortMode = .cpu
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            vm.selectedTab = .workloads
                         }
-                    memoryCard
-                        .onTapGesture {
-                            vm.processSortMode = .memory
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                vm.selectedTab = .workloads
-                            }
+                    } label: {
+                        cpuCard
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+
+                    Button {
+                        vm.processSortMode = .memory
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            vm.selectedTab = .workloads
                         }
+                    } label: {
+                        memoryCard
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
                 }
                 .frame(height: 138)
 
                 // Row 3: GPU & Thermal/Battery (124pt)
                 HStack(spacing: 10) {
-                    gpuCard
-                        .onTapGesture {
-                            vm.processSortMode = .memory
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                vm.selectedTab = .workloads
-                            }
+                    Button {
+                        vm.processSortMode = .memory
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            vm.selectedTab = .workloads
                         }
+                    } label: {
+                        gpuCard
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+
                     thermalPowerCard
                 }
                 .frame(height: 124)
 
-                // Row 4: Network (in-place flip) & Disk (80pt)
-                networkAndDiskCard
+                // Row 4: Network (3D card flip) & Disk (80pt)
+                networkAndDiskRow
                     .frame(height: 80)
             }
 
             if let result = vm.quickOptimizeResult {
                 quickOptimizeOverlay(result)
-                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .bottom)
+                                .combined(with: .scale(scale: 0.96))
+                                .combined(with: .opacity),
+                            removal: .move(edge: .bottom)
+                                .combined(with: .opacity)
+                        )
+                    )
                     .zIndex(5)
             }
         }
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: vm.quickOptimizeResult != nil)
         .frame(height: 440, alignment: .top)
     }
 
@@ -136,7 +153,7 @@ struct OverviewTab: View {
                     .foregroundStyle(headline.isUrgent ? Color.white : Color.accentColor)
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle())
                 .disabled(vm.isOptimizing)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -536,191 +553,226 @@ struct OverviewTab: View {
         }
     }
 
-    // MARK: - Row 4: Network (In-Place Flip) & Disk Dual Strip (80pt)
+    // MARK: - Row 4: Network (3D Physical Card Flip) & Disk (80pt)
 
-    private var networkAndDiskCard: some View {
-        GlassCard(padding: 11) {
-            HStack(spacing: 12) {
-                // Network Half (flips in-place without changing 80pt card height)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "network")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(netDownTint)
-                        Text(vm.showProMetrics ? "网络 (\(vm.network.primaryInterface))" : "网络")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showNetworkDetails.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                if !showNetworkDetails && vm.network.isProxyActive {
-                                    Circle()
-                                        .fill(Color.green)
-                                        .frame(width: 5, height: 5)
-                                }
-                                Text(showNetworkDetails ? "返回" : "详情")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            .foregroundStyle(showNetworkDetails ? Color.accentColor : .secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule().fill(showNetworkDetails ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
-                            )
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
+    private var networkAndDiskRow: some View {
+        HStack(spacing: 10) {
+            // Left: 3D Flippable Network Card
+            ZStack {
+                networkFrontCard
+                    .opacity(showNetworkDetails ? 0 : 1)
+                    .allowsHitTesting(!showNetworkDetails)
 
-                    if showNetworkDetails {
-                        // In-place diagnostic view (fits inside exact 34pt slot)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 5) {
-                                Button {
-                                    vm.copyLocalIP()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "doc.on.doc")
-                                            .font(.system(size: 8.5))
-                                            .foregroundStyle(netDownTint)
-                                        Text(vm.network.localIPv4.isEmpty ? "无内网 IP" : vm.network.localIPv4)
-                                            .font(.system(size: 9.8, weight: .medium))
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .help("点击复制本机局域网 IP")
+                networkBackCard
+                    .rotation3DEffect(.degrees(180), axis: (x: 0, y: 1, z: 0))
+                    .opacity(showNetworkDetails ? 1 : 0)
+                    .allowsHitTesting(showNetworkDetails)
+            }
+            .rotation3DEffect(
+                .degrees(showNetworkDetails ? 180 : 0),
+                axis: (x: 0, y: 1, z: 0),
+                perspective: 0.45
+            )
+            .animation(.spring(response: 0.36, dampingFraction: 0.82), value: showNetworkDetails)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                                HStack(spacing: 3) {
-                                    Circle()
-                                        .fill(vm.network.isProxyActive ? Color.green : Color.secondary.opacity(0.45))
-                                        .frame(width: 5, height: 5)
-                                    Text(vm.network.proxySummary.isEmpty ? "直连" : vm.network.proxySummary)
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.045), in: Capsule())
-
-                                Spacer(minLength: 0)
-                            }
-
-                            HStack(spacing: 6) {
-                                Button {
-                                    vm.flushDNS()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "arrow.triangle.2.circlepath")
-                                            .font(.system(size: 8.8, weight: .semibold))
-                                        Text(vm.showProMetrics ? "清 DNS" : "刷新网络")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-
-                                Text("点击 IP 复制")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-
-                                Spacer(minLength: 0)
-                            }
-                        }
-                        .frame(height: 36, alignment: .center)
-                    } else {
-                        // Live speed view (exact same 36pt slot)
-                        HStack(alignment: .center, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.down")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(netDownTint)
-                                    Text(Formatters.speed(vm.network.downloadBytesPerSec))
-                                        .font(.system(size: 10.8, weight: .semibold))
-                                        .lineLimit(1)
-                                        .monospacedDigit()
-                                }
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.up")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(netUpTint)
-                                    Text(Formatters.speed(vm.network.uploadBytesPerSec))
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .frame(width: 78, alignment: .leading)
-
-                            SparklineChart(points: vm.netDownHistory, tint: netDownTint, maxValue: 200, maxPoints: vm.maxHistory, height: 26)
-                        }
-                        .frame(height: 36, alignment: .center)
-                    }
+            // Right: Disk Card (clickable -> Cleanup tab)
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    vm.selectedTab = .cleanup
                 }
-                .frame(maxWidth: .infinity)
+            } label: {
+                GlassCard(padding: 10, interactive: true) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.blue)
+                            Text("磁盘空间")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text(String(format: "%.0f%%", vm.disk.usedPercent))
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                        }
 
-                Divider()
-                    .frame(height: 48)
+                        SegmentedBar(segments: [
+                            .init(id: "disk", fraction: vm.disk.usedPercent / 100.0, color: vm.disk.usedPercent > 85 ? .orange : .blue)
+                        ], height: 6)
 
-                // Disk Half (clickable -> Cleanup tab)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "internaldrive")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.blue)
-                        Text("磁盘空间")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(String(format: "%.0f%%", vm.disk.usedPercent))
-                            .font(.system(size: 11, weight: .semibold))
-                            .monospacedDigit()
+                        HStack(spacing: 4) {
+                            Text("可用 \(compactDecimalSize(vm.disk.availableBytes))")
+                                .font(.system(size: 10.2, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 2)
+                            Text("共 \(compactDecimalSize(vm.disk.totalBytes))")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .monospacedDigit()
                     }
-
-                    SegmentedBar(segments: [
-                        .init(id: "disk", fraction: vm.disk.usedPercent / 100.0, color: vm.disk.usedPercent > 85 ? .orange : .blue)
-                    ], height: 6)
-
-                    HStack(spacing: 4) {
-                        Text("可用 \(compactDecimalSize(vm.disk.availableBytes))")
-                            .font(.system(size: 10.2, weight: .medium))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 2)
-                        Text("共 \(compactDecimalSize(vm.disk.totalBytes))")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    .lineLimit(1)
-                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
-                .frame(width: 158)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        vm.selectedTab = .cleanup
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .frame(width: 156)
+        }
+    }
+
+    private var networkFrontCard: some View {
+        GlassCard(padding: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "network")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(netDownTint)
+                    Text(vm.showProMetrics ? "网络 (\(vm.network.primaryInterface))" : "网络")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Button {
+                        showNetworkDetails = true
+                        vm.runNetworkQuickCheck()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if vm.network.isProxyActive {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 5, height: 5)
+                            } else {
+                                Image(systemName: "waveform.path.ecg")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            Text("体检")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .help("1 秒检测 Wi-Fi 信号、代理与外网延迟")
                 }
+
+                HStack(alignment: .center, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(netDownTint)
+                            Text(Formatters.speed(vm.network.downloadBytesPerSec))
+                                .font(.system(size: 10.6, weight: .semibold))
+                                .lineLimit(1)
+                                .monospacedDigit()
+                        }
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(netUpTint)
+                            Text(Formatters.speed(vm.network.uploadBytesPerSec))
+                                .font(.system(size: 10.2, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .monospacedDigit()
+                        }
+                    }
+                    .frame(width: 74, alignment: .leading)
+
+                    SparklineChart(points: vm.netDownHistory, tint: netDownTint, maxValue: 200, maxPoints: vm.maxHistory, height: 26)
+                }
+                .frame(height: 36, alignment: .center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
+    }
+
+    private var networkBackCard: some View {
+        GlassCard(padding: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Line 1: 1-Second Network Check verdict
+                HStack(spacing: 5.5) {
+                    if vm.isCheckingNetwork {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 11, height: 11)
+                        Text("正在体检信号与外网延迟...")
+                            .font(.system(size: 10.4, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let report = vm.networkHealthReport {
+                        Circle()
+                            .fill(report.health.color)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(report.verdictDetail)
+                            .font(.system(size: 10.4, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
+                            .help("\(report.verdictTitle) · \(report.verdictDetail)")
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.45))
+                            .frame(width: 6.5, height: 6.5)
+                        Text("点击重测检查 Wi-Fi 与外网状态")
+                            .font(.system(size: 10.4, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 18, alignment: .leading)
+
+                // Line 2: Compact pill actions
+                HStack(spacing: 5) {
+                    networkActionPill("IP 复制", tint: nil) {
+                        vm.copyLocalIP()
+                    }
+                    .help(vm.network.localIPv4.isEmpty ? "当前无局域网 IP" : "复制本机 IP: \(vm.network.localIPv4)")
+
+                    networkActionPill("刷新网络", tint: nil) {
+                        vm.flushDNS()
+                    }
+                    .help("刷新系统 DNS 缓存")
+
+                    networkActionPill("重测", tint: Color.accentColor) {
+                        vm.runNetworkQuickCheck()
+                    }
+                    .disabled(vm.isCheckingNetwork)
+                    .opacity(vm.isCheckingNetwork ? 0.5 : 1.0)
+
+                    Spacer(minLength: 0)
+
+                    networkActionPill("返回", tint: nil) {
+                        showNetworkDetails = false
+                    }
+                }
+                .frame(height: 24, alignment: .center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+    }
+
+    private func networkActionPill(_ title: String, tint: Color?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(tint ?? .secondary)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule().fill(tint != nil ? tint!.opacity(0.15) : Color.primary.opacity(0.065))
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 
     // MARK: - Quick Optimize Smoked-Glass Overlay Sheet (Preserves 440pt Height)
@@ -738,7 +790,7 @@ struct OverviewTab: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color.black.opacity(isDark ? 0.54 : 0.26))
                 .onTapGesture {
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                         vm.dismissQuickOptimizeResult()
                     }
                 }
@@ -752,7 +804,7 @@ struct OverviewTab: View {
                         .font(.system(size: 13.5, weight: .bold, design: .rounded))
                     Spacer()
                     Button {
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             vm.dismissQuickOptimizeResult()
                         }
                     } label: {
@@ -763,7 +815,7 @@ struct OverviewTab: View {
                             .padding(.vertical, 5)
                             .background(Color.accentColor, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                 }
 
                 HStack(spacing: 6) {
@@ -815,7 +867,7 @@ struct OverviewTab: View {
                                         .background(Color.orange.opacity(0.18), in: Capsule())
                                         .foregroundStyle(.orange)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileCardButtonStyle())
                             }
                         }
 
@@ -849,7 +901,7 @@ struct OverviewTab: View {
                                         .background(Color.purple.opacity(0.18), in: Capsule())
                                         .foregroundStyle(.purple)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileCardButtonStyle())
                                 .disabled(vm.unloadingOllamaModel != nil)
                             }
                         }

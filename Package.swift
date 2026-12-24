@@ -20,7 +20,10 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("CoreWLAN"),
+                .linkedFramework("Network"),
+                .linkedFramework("UserNotifications")
             ]
         )
     ]

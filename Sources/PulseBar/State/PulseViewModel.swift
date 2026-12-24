@@ -36,11 +36,25 @@ final class PulseViewModel {
     var cleanupTargets: [CleanupTarget] = []
     var launchItems: [BackgroundLaunchItem] = []
 
-    // Native System Switches, Battery Charge Limiter, Global Hotkeys & Native Updater (event-driven, zero daemon)
+    // Native System Switches, Battery Charge Limiter, Global Hotkeys, Native Updater, Health Alerts & Clipboard Guard (event-driven, zero daemon)
     let switches = SwitchController()
     let batteryLimit = BatteryChargeController()
     let hotkeys = GlobalHotkeyManager()
     let updater = AppUpdateController()
+    let healthAlerts = HealthAlertManager()
+    let clipboardGuard = ClipboardPrivacyGuard()
+
+    // Feature C: 1-Second Network Quick Check
+    var networkHealthReport: NetworkHealthReport? = nil
+    var isCheckingNetwork: Bool = false
+
+    // Feature A: App Uninstaller (with reversible Trash move)
+    var installedApps: [InstalledAppEntry] = []
+    var isScanningApps: Bool = false
+    var selectedUninstallApp: InstalledAppEntry? = nil
+    var uninstallLeftovers: [AppLeftoverItem] = []
+    var isScanningLeftovers: Bool = false
+    var isUninstallingApp: Bool = false
 
     var isScanningCleanup = false
     var isScanningLaunchItems = false
@@ -255,15 +269,23 @@ final class PulseViewModel {
     var onClosePopover: (() -> Void)? = nil {
         didSet { switches.onClosePopover = onClosePopover }
     }
+    var onToggleClipboardPanel: (() -> Void)? = nil
+
+    func openClipboardPanel() {
+        onToggleClipboardPanel?()
+    }
 
     // Internal Collectors
     private let sysCollector = SystemMetricsCollector()
     private let siliconCollector = AppleSiliconCollector()
     private let workloadService = WorkloadsAndCleanupService()
+    private let uninstallerService = AppUninstallerService()
+    private let networkDiagnostic = NetworkDiagnosticService()
     private let pollQueue = DispatchQueue(label: "com.pulsebar.app.poll", qos: .utility)
     private var dispatchTimer: DispatchSourceTimer?
     private var isSleeping = false
     private var tickCount = 0
+    private var popoverSessionID = 0
     private var lastCleanupScan: Date? = nil
     private var isPollingMetrics = false
     private var isRefreshingWorkloads = false
@@ -337,6 +359,9 @@ final class PulseViewModel {
             self?.showToast(msg, icon: icon, isError: isErr)
         }
         self.updater.onToast = { [weak self] msg, icon, isErr in
+            self?.showToast(msg, icon: icon, isError: isErr)
+        }
+        self.clipboardGuard.onToast = { [weak self] msg, icon, isErr in
             self?.showToast(msg, icon: icon, isError: isErr)
         }
         self.hotkeys.onTrigger = { [weak self] action in
@@ -586,11 +611,17 @@ final class PulseViewModel {
     }
 
     func onPopoverClosed() {
+        popoverSessionID &+= 1
         isPopoverOpen = false
         frozenProcessOrder = nil
         quickOptimizeResult = nil
-        // Immediately drop transient UI/process/cleanup caches so idle RAM stays rock-bottom
+        selectedUninstallApp = nil
+        isScanningLeftovers = false
+        networkHealthReport = nil
+        // Immediately drop transient UI/process/cleanup/uninstaller caches so idle RAM stays rock-bottom
         iconCache.removeAll(keepingCapacity: false)
+        installedApps.removeAll(keepingCapacity: false)
+        uninstallLeftovers.removeAll(keepingCapacity: false)
         processes.removeAll(keepingCapacity: false)
         listeningPorts.removeAll(keepingCapacity: false)
         cleanupTargets.removeAll(keepingCapacity: false)
@@ -627,12 +658,16 @@ final class PulseViewModel {
                 if self.isSleeping && self.pauseOnSleep { return }
                 self.tickCount += 1
 
+                // Zero extra timers: piggyback clipboard privacy guard polling on the telemetry tick
+                self.clipboardGuard.pollIfNeeded()
+
                 let isOverviewVisible = self.isPopoverOpen && self.selectedTab == .overview
                 let needGPU = isOverviewVisible || (!self.menuBarMinimalMode && self.showGPUInMenuBar)
                 let needThermalSensors = isOverviewVisible || (!self.menuBarMinimalMode && self.showTempInMenuBar)
                 let needBatteryCheck = self.batteryLimit.isEnabled && !self.batteryLimit.isHardwareUnsupported && (self.tickCount % 10 == 0)
                 let needBatteryOnly = !needThermalSensors && ((!self.menuBarMinimalMode && self.showBatInMenuBar) || needBatteryCheck)
-                let needDisk = isOverviewVisible && (self.tickCount % 3 == 0)
+                let needPeriodicLowDiskCheck = self.healthAlerts.isEnabled && self.healthAlerts.lowDiskAlertEnabled && (self.tickCount % 60 == 0)
+                let needDisk = (isOverviewVisible && (self.tickCount % 3 == 0)) || needPeriodicLowDiskCheck
 
                 await self.pollFastMetrics(
                     includeGPU: needGPU,
@@ -746,6 +781,11 @@ final class PulseViewModel {
             self.batteryLimit.evaluate(thermal: self.thermal)
         }
         if let d = snapshot.7 { self.disk = d }
+
+        // Evaluate proactive health alerts with freshly read metrics (avoid stale thermal/disk readings)
+        let thermalForAlert = includeThermalSensors ? self.thermal : ThermalAndPowerMetrics()
+        let diskForAlert = (snapshot.7 != nil) ? self.disk : DiskMetrics()
+        self.healthAlerts.evaluate(memory: self.memory, thermal: thermalForAlert, disk: diskForAlert)
 
         sampleCounter += 1
         appendHistory(&cpuHistory, value: cpu.totalPercent)
@@ -915,7 +955,112 @@ final class PulseViewModel {
             switches.toggle(.hideDesktop)
         case .cleanScreen:
             switches.triggerScene(.cleanScreen)
+        case .clipboardGuard:
+            onToggleClipboardPanel?()
         }
+    }
+
+    // MARK: - Feature C: 1-Second Network Quick Check
+
+    func runNetworkQuickCheck() {
+        guard !isCheckingNetwork else { return }
+        isCheckingNetwork = true
+        let diag = networkDiagnostic
+        let iface = network.primaryInterface
+        let proxy = network.isProxyActive
+        let session = popoverSessionID
+        Task {
+            let report = await diag.runQuickCheck(primaryInterface: iface, proxyActive: proxy)
+            if self.popoverSessionID == session {
+                self.networkHealthReport = report
+            }
+            self.isCheckingNetwork = false
+        }
+    }
+
+    // MARK: - Feature A: App Uninstaller (Reversible Trash Move)
+
+    func loadInstalledAppsIfNeeded(force: Bool = false) {
+        guard !isScanningApps else { return }
+        if !force && !installedApps.isEmpty { return }
+        isScanningApps = true
+        let svc = uninstallerService
+        let session = popoverSessionID
+        Task {
+            let apps = await Task.detached(priority: .utility) {
+                svc.scanInstalledApps()
+            }.value
+            if self.popoverSessionID == session {
+                self.installedApps = apps
+            }
+            self.isScanningApps = false
+        }
+    }
+
+    func selectAppForUninstall(_ app: InstalledAppEntry) {
+        selectedUninstallApp = app
+        uninstallLeftovers = []
+        isScanningLeftovers = true
+        let svc = uninstallerService
+        let targetID = app.id
+        Task {
+            let items = await Task.detached(priority: .userInitiated) {
+                svc.scanLeftovers(for: app)
+            }.value
+            if self.selectedUninstallApp?.id == targetID {
+                self.uninstallLeftovers = items
+                self.isScanningLeftovers = false
+            }
+        }
+    }
+
+    func toggleUninstallLeftover(_ item: AppLeftoverItem) {
+        guard let idx = uninstallLeftovers.firstIndex(where: { $0.id == item.id }) else { return }
+        uninstallLeftovers[idx].isSelected.toggle()
+    }
+
+    func cancelUninstallSelection() {
+        selectedUninstallApp = nil
+        uninstallLeftovers.removeAll(keepingCapacity: false)
+        isScanningLeftovers = false
+    }
+
+    func executeUninstallSelectedApp() {
+        guard !isUninstallingApp, let app = selectedUninstallApp else { return }
+        isUninstallingApp = true
+        let svc = uninstallerService
+        let leftoversSnapshot = uninstallLeftovers
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                svc.uninstallToTrash(app: app, leftovers: leftoversSnapshot)
+            }.value
+            self.isUninstallingApp = false
+            if result.ok {
+                self.installedApps.removeAll { $0.id == app.id }
+                self.iconCache.removeValue(forKey: app.appPath)
+                self.selectedUninstallApp = nil
+                self.uninstallLeftovers.removeAll(keepingCapacity: false)
+                self.isScanningLeftovers = false
+                if let warning = result.errorMessage, !warning.isEmpty {
+                    self.showToast("已移入废纸篓，释放 \(Formatters.bytes(result.freedBytes))（部分残留受权限保护）", icon: "trash.fill")
+                } else {
+                    self.showToast("已移入废纸篓，释放 \(Formatters.bytes(result.freedBytes))", icon: "trash.fill")
+                }
+                await self.pollFastMetrics(includeGPU: false, includeThermalSensors: false, includeBatteryOnly: false, includeDisk: true)
+            } else {
+                let msg = result.errorMessage ?? "卸载失败，请检查应用权限"
+                self.showToast(msg, icon: "exclamationmark.triangle.fill", isError: true)
+            }
+        }
+    }
+
+    func appIconForUninstaller(_ appPath: String) -> NSImage {
+        if let cached = iconCache[appPath] {
+            return cached
+        }
+        let thumb = uninstallerService.appIcon(for: appPath)
+        iconCache[appPath] = thumb
+        return thumb
     }
 
     func openPortInBrowser(_ port: ListeningPortEntry) {

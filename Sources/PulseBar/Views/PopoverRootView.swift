@@ -15,8 +15,8 @@ struct PopoverRootView: View {
         } else {
             let isDark = (vm.appearanceMode == .dark) || (vm.appearanceMode == .system && colorScheme == .dark)
             let backdropColor: Color = isDark
-                ? Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.88)
-                : Color(red: 0.94, green: 0.95, blue: 0.97).opacity(0.70)
+                ? Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.94)
+                : Color(red: 0.95, green: 0.96, blue: 0.98).opacity(0.93)
 
             ZStack(alignment: .bottom) {
                 VStack(spacing: 0) {
@@ -63,6 +63,21 @@ struct PopoverRootView: View {
             .frame(width: 448, height: useScrollView ? 596 : nil)
             .frame(minHeight: 596, alignment: .top)
             .background(backdropColor)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(isDark ? 0.22 : 0.75),
+                                Color.white.opacity(isDark ? 0.06 : 0.25)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.9
+                    )
+            )
             .preferredColorScheme(vm.appearanceMode.swiftUIColorScheme)
         }
     }
@@ -141,7 +156,7 @@ private struct PopoverHeaderBar: View {
                     )
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle())
                 .help(vm.barHiderIsCollapsed ? "展开被收纳的状态栏图标" : "收起「│」左侧的状态栏图标")
             }
 
@@ -155,7 +170,7 @@ private struct PopoverHeaderBar: View {
                     .background(Color.primary.opacity(0.06), in: Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileCardButtonStyle())
             .help("立即刷新 (⌘R)")
             .keyboardShortcut("r", modifiers: .command)
         }

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SwitchesTab: View {
-    let vm: PulseViewModel
+    @Bindable var vm: PulseViewModel
     @State private var isEditingVisible = false
 
     private var sw: SwitchController { vm.switches }
@@ -19,10 +19,13 @@ struct SwitchesTab: View {
                 batteryLimitCard
             }
 
-            // Row 4: Common System Switches
+            // Row 4: Clipboard Privacy Guard (Pure RAM, Zero Disk)
+            clipboardPrivacyGuardCard
+
+            // Row 5: Common System Switches
             switchesCard
 
-            // Row 5: Paired Bluetooth Audio Quick Connect
+            // Row 6: Paired Bluetooth Audio Quick Connect
             if !sw.bluetoothDevices.isEmpty {
                 bluetoothCard
             }
@@ -77,7 +80,7 @@ struct SwitchesTab: View {
                             .strokeBorder(isActive ? scene.color.opacity(0.55) : Color.clear, lineWidth: 1.2)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle())
             }
         }
     }
@@ -113,7 +116,7 @@ struct SwitchesTab: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileCardButtonStyle())
     }
 
     // MARK: - Battery Charge Limiter Card (Native PowerUI + Legacy SMC Fallback)
@@ -404,6 +407,128 @@ struct SwitchesTab: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: - Clipboard Privacy Guard Card (Pure RAM, Zero Disk)
+
+    private var clipboardPrivacyGuardCard: some View {
+        let cg = vm.clipboardGuard
+        let accent = Color(red: 0.22, green: 0.56, blue: 0.96)
+
+        return GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Line 1: Shield icon + title + status pill + switch
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(cg.isEnabled ? .white : accent)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            cg.isEnabled ? accent : accent.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        )
+
+                    Text("剪贴板隐私保护")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+
+                    StatusPill(
+                        text: cg.isEnabled ? cg.retention.badgeLabel : "已关闭",
+                        color: cg.isEnabled ? accent : .secondary
+                    )
+
+                    Spacer(minLength: 4)
+
+                    PulseSwitch(
+                        isOn: Binding(
+                            get: { cg.isEnabled },
+                            set: { cg.isEnabled = $0 }
+                        ),
+                        tint: accent
+                    )
+                }
+
+                // Line 2: Retention pills + floating panel & clear actions (when enabled) or calm description
+                if cg.isEnabled {
+                    HStack(spacing: 5) {
+                        HStack(spacing: 3.5) {
+                            ForEach(ClipboardRetention.allCases) { option in
+                                let selected = (cg.retention == option)
+                                Button {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                        cg.retention = option
+                                    }
+                                } label: {
+                                    Text(shortRetentionLabel(option))
+                                        .font(.system(size: 9.8, weight: selected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 7.5)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            Capsule().fill(selected ? accent.opacity(0.20) : Color.primary.opacity(0.06))
+                                        )
+                                        .foregroundStyle(selected ? accent : .secondary)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            vm.openClipboardPanel()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "rectangle.stack")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("浮层")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 3.5)
+                            .background(accent.opacity(0.15), in: Capsule())
+                            .foregroundStyle(accent)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .help("打开临时剪贴板浮层 (⌃⌥V)")
+
+                        Button {
+                            cg.clearAll()
+                        } label: {
+                            Text("清空")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.065), in: Capsule())
+                                .foregroundStyle(.secondary)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .help("立即清空系统剪贴板与内存临时记录")
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                } else {
+                    Text("自动清理复制留痕，息屏或超时即焚，纯内存不落盘")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func shortRetentionLabel(_ retention: ClipboardRetention) -> String {
+        switch retention {
+        case .min5: return "5分"
+        case .min15: return "15分"
+        case .hour1: return "1时"
+        case .lockOnly: return "锁屏"
         }
     }
 

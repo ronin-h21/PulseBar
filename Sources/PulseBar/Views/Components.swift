@@ -1,6 +1,17 @@
 import SwiftUI
 import AppKit
 
+// MARK: - Tactile Card Press Button Style (Restrained Physical Feedback)
+
+struct TactileCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
 // MARK: - Apple Glass Bento Card (High-Contrast Smoked Dark + Luminous Light)
 
 struct GlassCard<Content: View>: View {

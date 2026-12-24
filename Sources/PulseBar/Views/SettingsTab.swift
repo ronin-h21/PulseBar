@@ -16,10 +16,13 @@ struct SettingsTab: View {
             // Card 3: Global Hotkeys
             globalHotkeysCard
 
-            // Card 4: General Settings (Pro View, Appearance, Polling, Login)
+            // Card 4: Proactive Health Alerts (Compact 2-Line Card)
+            healthAlertsCard
+
+            // Card 5: General Settings (Pro View, Appearance, Polling, Login)
             systemPreferencesCard
 
-            // Card 5: Device Profile + Resource Footprint + Diagnostics
+            // Card 6: Device Profile + Resource Footprint + Diagnostics
             aboutAndDiagnosticsCard
         }
     }
@@ -254,7 +257,12 @@ struct SettingsTab: View {
     // MARK: - Card 3: Global Hotkeys
 
     private var globalHotkeysCard: some View {
-        GlassCard(padding: 12) {
+        let allActions = Array(GlobalHotkeyAction.allCases)
+        let pairedCount = (allActions.count / 2) * 2
+        let pairedActions = Array(allActions.prefix(pairedCount))
+        let trailingAction: GlobalHotkeyAction? = (allActions.count % 2 == 1) ? allActions.last : nil
+
+        return GlassCard(padding: 12) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
                     Label("全局快捷键", systemImage: "command.square")
@@ -264,48 +272,152 @@ struct SettingsTab: View {
                     PulseSwitch(isOn: $vm.globalHotkeysEnabled)
                 }
 
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)],
-                    spacing: 6
-                ) {
-                    ForEach(GlobalHotkeyAction.allCases) { action in
-                        HStack(spacing: 6) {
-                            Image(systemName: action.icon)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(vm.globalHotkeysEnabled ? Color.accentColor : .secondary)
-                                .frame(width: 14)
-                            Text(action.title)
-                                .font(.system(size: 10.3, weight: .medium))
-                                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            Text(action.shortcutBadge)
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .tertiary)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 2)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(Color.primary.opacity(0.075))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
-                                )
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                VStack(spacing: 6) {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)],
+                        spacing: 6
+                    ) {
+                        ForEach(pairedActions) { action in
+                            hotkeyBadgeRow(action)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.primary.opacity(0.04))
-                        )
+                    }
+
+                    if let last = trailingAction {
+                        hotkeyBadgeRow(last)
                     }
                 }
                 .opacity(vm.globalHotkeysEnabled ? 1.0 : 0.55)
             }
         }
+    }
+
+    private func hotkeyBadgeRow(_ action: GlobalHotkeyAction) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: action.icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(vm.globalHotkeysEnabled ? Color.accentColor : .secondary)
+                .frame(width: 14)
+            Text(action.title)
+                .font(.system(size: 10.3, weight: .medium))
+                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Text(action.shortcutBadge)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(vm.globalHotkeysEnabled ? .primary : .tertiary)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.primary.opacity(0.075))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                )
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+    }
+
+    // MARK: - Card 4: Proactive Health Alerts (Compact 2-Line Card)
+
+    private var healthAlertsCard: some View {
+        let alerts = vm.healthAlerts
+
+        return GlassCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 7) {
+                // Line 1: Bell icon + title + master switch
+                HStack(spacing: 6) {
+                    Label("主动健康轻提醒", systemImage: "bell.badge")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    PulseSwitch(
+                        isOn: Binding(
+                            get: { alerts.isEnabled },
+                            set: { alerts.isEnabled = $0 }
+                        )
+                    )
+                }
+
+                // Line 2: 3 crisp toggle pills (when enabled) or calm description
+                if alerts.isEnabled {
+                    HStack(spacing: 6) {
+                        healthAlertTogglePill(
+                            title: "磁盘 <15G",
+                            icon: "internaldrive",
+                            isOn: Binding(
+                                get: { alerts.lowDiskAlertEnabled },
+                                set: { alerts.lowDiskAlertEnabled = $0 }
+                            )
+                        )
+                        healthAlertTogglePill(
+                            title: "机身过热",
+                            icon: "thermometer.high",
+                            isOn: Binding(
+                                get: { alerts.highTempAlertEnabled },
+                                set: { alerts.highTempAlertEnabled = $0 }
+                            )
+                        )
+                        healthAlertTogglePill(
+                            title: "内存吃紧",
+                            icon: "memorychip",
+                            isOn: Binding(
+                                get: { alerts.highMemoryAlertEnabled },
+                                set: { alerts.highMemoryAlertEnabled = $0 }
+                            )
+                        )
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                } else {
+                    Text("仅在磁盘将满、持续过热或内存吃紧时轻提醒，带冷却防打扰")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func healthAlertTogglePill(title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        let active = isOn.wrappedValue
+        return Button {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                isOn.wrappedValue.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10.2, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(active ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        active ? Color.accentColor.opacity(0.36) : Color.primary.opacity(0.06),
+                        lineWidth: 0.75
+                    )
+            )
+            .foregroundStyle(active ? Color.accentColor : .secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 
     // MARK: - Card 4: General Settings

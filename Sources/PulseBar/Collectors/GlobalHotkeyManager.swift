@@ -6,6 +6,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
     case toggleKeepAwake = 2
     case toggleHideDesktop = 3
     case cleanScreen = 4
+    case clipboardGuard = 5
 
     var id: UInt32 { rawValue }
 
@@ -15,6 +16,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .toggleKeepAwake: return "切换防休眠"
         case .toggleHideDesktop: return "隐藏/显示桌面图标"
         case .cleanScreen: return "进入清洁锁屏"
+        case .clipboardGuard: return "剪贴板保护"
         }
     }
 
@@ -24,6 +26,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .toggleKeepAwake: return "⌃⌥K"
         case .toggleHideDesktop: return "⌃⌥D"
         case .cleanScreen: return "⌃⌥C"
+        case .clipboardGuard: return "⌃⌥V"
         }
     }
 
@@ -33,6 +36,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .toggleKeepAwake: return "cup.and.saucer.fill"
         case .toggleHideDesktop: return "macwindow"
         case .cleanScreen: return "hand.raised.fingers.spread.fill"
+        case .clipboardGuard: return "shield.lefthalf.filled"
         }
     }
 
@@ -42,6 +46,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .toggleKeepAwake: return UInt32(kVK_ANSI_K)
         case .toggleHideDesktop: return UInt32(kVK_ANSI_D)
         case .cleanScreen: return UInt32(kVK_ANSI_C)
+        case .clipboardGuard: return UInt32(kVK_ANSI_V)
         }
     }
 }
