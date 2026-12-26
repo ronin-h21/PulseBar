@@ -62,7 +62,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var vm: PulseViewModel!
     private var eventMonitor: Any?
     private var isClosingCard: Bool = false
-    private var lastRenderKey: String = ""
+    private var lastRenderSignature: MenuBarRenderer.RenderSignature?
+    private var postCloseReliefWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         vm = PulseViewModel()
@@ -148,25 +149,32 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
         vm?.batteryLimit.restoreChargingOnQuit()
     }
 
-    // Dirty-checked Retina rendering: 0 CoreGraphics draws if displayed digits didn't change
+    // Zero-allocation value-type dirty check: 0 CoreGraphics draws & 0 NSImage allocations if unchanged
     private func refreshStatusBarImage() {
         let cfg = vm.menuBarConfig
-        let cpuInt = Int(min(100, max(0, vm.cpu.totalPercent)).rounded())
-        let memInt = Int(min(100, max(0, vm.memory.pressurePercent)).rounded())
-        let gpuInt = Int(min(100, max(0, vm.gpu.deviceUtilization)).rounded())
-        let tempInt = Int(vm.thermal.socPeakTempC.rounded())
-        let batInt = vm.thermal.batteryPercent
-        let downKey: String
-        if cfg.showNet {
-            let s = MenuBarRenderer.humanSpeed(vm.network.downloadBytesPerSec)
-            downKey = "\(s.number)\(s.unit)"
-        } else {
-            downKey = ""
-        }
-        let key = "\(cfg.minimalMode)|\(cfg.showCPU):\(cpuInt)|\(cfg.showMemory):\(memInt)|\(cfg.showGPU):\(gpuInt):\(vm.gpu.available)|\(cfg.showTemp):\(tempInt)|\(cfg.showBattery):\(batInt):\(vm.thermal.isCharging)|\(downKey)"
+        let scale = statusItem.button?.window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        let effectiveName = statusItem.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        let isDark = (effectiveName == .darkAqua)
 
-        guard key != lastRenderKey else { return }
-        lastRenderKey = key
+        let signature = MenuBarRenderer.RenderSignature(
+            config: cfg,
+            cpuPercent: vm.cpu.totalPercent,
+            memPercent: vm.memory.pressurePercent,
+            gpuPercent: vm.gpu.deviceUtilization,
+            gpuAvailable: vm.gpu.available,
+            tempC: vm.thermal.socPeakTempC,
+            downBytesPerSec: vm.network.downloadBytesPerSec,
+            hasBattery: vm.thermal.hasBattery,
+            batteryPercent: vm.thermal.batteryPercent,
+            isCharging: vm.thermal.isCharging,
+            scale: scale,
+            isDarkAppearance: isDark
+        )
+
+        guard signature != lastRenderSignature else { return }
+        lastRenderSignature = signature
 
         autoreleasepool {
             let img = MenuBarRenderer.render(
@@ -179,7 +187,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
                 downBytesPerSec: vm.network.downloadBytesPerSec,
                 hasBattery: vm.thermal.hasBattery,
                 batteryPercent: vm.thermal.batteryPercent,
-                isCharging: vm.thermal.isCharging
+                isCharging: vm.thermal.isCharging,
+                scale: scale,
+                isDarkAppearance: isDark
             )
             let oldW = statusItem.button?.image?.size.width ?? 0
             let widthChanged = abs(oldW - img.size.width) > 2.0
@@ -247,6 +257,9 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private func openCard(relativeTo button: NSStatusBarButton) {
+        postCloseReliefWorkItem?.cancel()
+        postCloseReliefWorkItem = nil
+
         if cardPanel != nil {
             closeCard(immediate: true)
         }
@@ -332,9 +345,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
         vm.onPopoverClosed()
 
         let teardown: @MainActor () -> Void = { [weak self] in
-            panel.orderOut(nil)
-            panel.contentViewController = nil
-            panel.close()
+            autoreleasepool {
+                panel.orderOut(nil)
+                panel.contentViewController = nil
+                panel.contentView = nil
+                panel.close()
+            }
             if self?.cardPanel === panel {
                 self?.cardPanel = nil
                 self?.isClosingCard = false
@@ -344,6 +360,18 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSWindowDelega
                 CATransaction.flush()
                 malloc_zone_pressure_relief(nil, 0)
             }
+
+            // Second-pass relief catches deferred SwiftUI AttributeGraph / CoreAnimation frees
+            self?.postCloseReliefWorkItem?.cancel()
+            let secondSweep = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.cardPanel == nil else { return }
+                    CATransaction.flush()
+                    malloc_zone_pressure_relief(nil, 0)
+                }
+            }
+            self?.postCloseReliefWorkItem = secondSweep
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: secondSweep)
         }
 
         if immediate {
@@ -534,10 +562,10 @@ private enum PreviewDumper {
         vm.disk = DiskMetrics(totalBytes: 1_995_000_000_000, usedBytes: 315_000_000_000, availableBytes: 1_680_000_000_000)
         vm.selfFootprint = SelfFootprint(memoryBytes: 24_800_000, cpuPercent: 0.0)
 
-        vm.cpuHistory = (0..<36).map { MetricPoint(id: 100 + $0, value: 12 + sin(Double($0) * 0.45) * 9 + Double($0 % 5)) }
-        vm.memoryHistory = (0..<36).map { MetricPoint(id: 100 + $0, value: 26 + cos(Double($0) * 0.25) * 4) }
-        vm.gpuHistory = (0..<36).map { MetricPoint(id: 100 + $0, value: 15 + sin(Double($0) * 0.6) * 12 + 4) }
-        vm.netDownHistory = (0..<36).map { MetricPoint(id: 100 + $0, value: 80 + sin(Double($0) * 0.5) * 60 + 30) }
+        vm.cpuHistory = RingBuffer(capacity: 36, initialValues: (0..<36).map { 12 + sin(Double($0) * 0.45) * 9 + Double($0 % 5) })
+        vm.memoryHistory = RingBuffer(capacity: 36, initialValues: (0..<36).map { 26 + cos(Double($0) * 0.25) * 4 })
+        vm.gpuHistory = RingBuffer(capacity: 36, initialValues: (0..<36).map { 15 + sin(Double($0) * 0.6) * 12 + 4 })
+        vm.netDownHistory = RingBuffer(capacity: 36, initialValues: (0..<36).map { 80 + sin(Double($0) * 0.5) * 60 + 30 })
 
         vm.isOllamaReachable = true
         vm.ollamaModels = [

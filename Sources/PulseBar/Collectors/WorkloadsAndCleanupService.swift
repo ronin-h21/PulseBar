@@ -11,36 +11,25 @@ final class WorkloadsAndCleanupService {
     // MARK: - Top Processes
 
     func fetchProcesses() -> [ProcessEntry] {
-        guard let output = runSubprocess("/bin/ps", arguments: ["-axo", "pid,%cpu,rss,comm"], timeout: 3.0) else {
-            return []
-        }
+        let kernelProcs = KernelProcessScanner.fetchKernelProcesses()
+        guard !kernelProcs.isEmpty else { return [] }
 
         let myPID = ProcessInfo.processInfo.processIdentifier
         let runningAppNames = buildRunningAppNameMap()
         var bundleExecutableCache: [String: String?] = [:]
         var entries: [ProcessEntry] = []
-        let lines = output.split(separator: "\n").dropFirst()
+        entries.reserveCapacity(kernelProcs.count)
 
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
-            let parts = trimmed.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-            guard parts.count == 4,
-                  let pid = Int32(parts[0]),
-                  let cpu = Double(parts[1]),
-                  let rssKB = UInt64(parts[2]) else { continue }
-
-            let commPath = String(parts[3])
-            let resolvedPath = resolvedExecutablePath(for: pid) ?? commPath
-            let rawExecName = (resolvedPath as NSString).lastPathComponent
+        for proc in kernelProcs {
+            let pid = proc.pid
+            let resolvedPath = proc.path
+            let rawExecName = proc.executableName
             let displayName = resolveDisplayName(
                 pid: pid,
                 resolvedPath: resolvedPath,
                 runningAppNames: runningAppNames,
                 bundleExecutableCache: &bundleExecutableCache
             )
-            // Use exact Activity Monitor phys_footprint when permitted, fallback to RSS for root daemons
-            let memBytes = processPhysicalFootprint(pid: pid) ?? (rssKB * 1024)
             let isProtected = pid == myPID ||
                 pid <= 1 ||
                 protectedExactNames.contains(displayName) ||
@@ -54,22 +43,13 @@ final class WorkloadsAndCleanupService {
                 id: pid,
                 name: displayName,
                 path: resolvedPath,
-                cpuPercent: cpu,
-                rssBytes: memBytes,
+                cpuPercent: proc.cpuPercent,
+                rssBytes: proc.memoryBytes,
                 isProtected: isProtected
             ))
         }
 
         return entries
-    }
-
-    private func resolvedExecutablePath(for pid: Int32) -> String? {
-        guard pid > 0 else { return nil }
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard len > 0 else { return nil }
-        let path = String(cString: buffer)
-        return path.isEmpty ? nil : path
     }
 
     private func buildRunningAppNameMap() -> [Int32: String] {
@@ -95,16 +75,6 @@ final class WorkloadsAndCleanupService {
         }
         return cleanProcessName(from: resolvedPath, bundleExecutableCache: &bundleExecutableCache)
             .precomposedStringWithCanonicalMapping
-    }
-
-    private func processPhysicalFootprint(pid: Int32) -> UInt64? {
-        var rinfo = rusage_info_v4()
-        let res = withUnsafeMutablePointer(to: &rinfo) { ptr in
-            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
-                proc_pid_rusage(pid, RUSAGE_INFO_V4, rptr)
-            }
-        }
-        return (res == 0 && rinfo.ri_phys_footprint > 0) ? rinfo.ri_phys_footprint : nil
     }
 
     func terminateProcess(pid: Int32, force: Bool = false) -> Bool {
@@ -257,69 +227,44 @@ final class WorkloadsAndCleanupService {
         return runSubprocess(dockerPath, arguments: [action, id], timeout: 10.0) != nil
     }
 
-    // MARK: - Local Listening Ports (On-Demand Dev Port Monitor, Zero Idle Overhead)
+    // MARK: - Local Listening Ports (Zero-Subprocess Kernel Socket Scanner)
 
     func fetchListeningPorts() -> [ListeningPortEntry] {
-        guard let output = runSubprocess("/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout: 2.5) else {
-            return []
-        }
-
         let devPriorityPorts: Set<Int> = [
             3000, 3001, 4000, 4200, 5000, 5173, 5174, 5432, 6379,
             7860, 8000, 8080, 8081, 8888, 9000, 9090, 11434, 27017
         ]
 
+        let ignoredDaemons: Set<String> = [
+            "controlce", "controlcenter", "rapportd",
+            "airplayxp", "airplayxpchelper", "mdnsresponder"
+        ]
+
         let runningAppNames = buildRunningAppNameMap()
-        var currentPID: Int32 = 0
-        var currentCmd: String = ""
+        let kernelPorts = KernelProcessScanner.fetchListeningPorts(runningAppNames: runningAppNames)
+
         var seen = Set<String>()
         var results: [ListeningPortEntry] = []
+        results.reserveCapacity(kernelPorts.count)
 
-        for rawLine in output.split(separator: "\n") {
-            guard let first = rawLine.first else { continue }
-            let val = String(rawLine.dropFirst())
-            switch first {
-            case "p":
-                currentPID = Int32(val) ?? 0
-            case "c":
-                currentCmd = val.replacingOccurrences(of: "\\x20", with: " ")
-            case "n":
-                // Examples: "*:3000", "127.0.0.1:11434", "[::1]:5173"
-                guard let colonIdx = val.lastIndex(of: ":") else { continue }
-                let portStr = String(val[val.index(after: colonIdx)...])
-                guard let port = Int(portStr), port > 0, currentPID > 1 else { continue }
-                let addr = String(val[..<colonIdx])
-                let key = "\(currentPID)-\(port)"
-                guard !seen.contains(key) else { continue }
-                seen.insert(key)
-
-                // Skip internal Apple system daemons
-                let lower = currentCmd.lowercased()
-                if lower == "controlce" || lower == "rapportd" || lower == "airplayxp" || lower == "mDNSResponder".lowercased() {
-                    continue
-                }
-
-                let resolvedName: String
-                if let appName = runningAppNames[currentPID] {
-                    resolvedName = appName.precomposedStringWithCanonicalMapping
-                } else if let execPath = resolvedExecutablePath(for: currentPID) {
-                    let execLast = (execPath as NSString).lastPathComponent
-                    resolvedName = execLast.isEmpty ? currentCmd : execLast.precomposedStringWithCanonicalMapping
-                } else {
-                    resolvedName = currentCmd
-                }
-
-                let isDev = devPriorityPorts.contains(port) || (port >= 3000 && port <= 12000)
-                results.append(ListeningPortEntry(
-                    port: port,
-                    pid: currentPID,
-                    processName: resolvedName,
-                    address: addr == "*" ? "0.0.0.0" : addr,
-                    isDevPort: isDev
-                ))
-            default:
-                break
+        for item in kernelPorts {
+            let lowerExec = item.executableName.lowercased()
+            let lowerName = item.processName.lowercased()
+            if ignoredDaemons.contains(lowerExec) || ignoredDaemons.contains(lowerName) {
+                continue
             }
+
+            let key = "\(item.pid)-\(item.port)"
+            guard seen.insert(key).inserted else { continue }
+
+            let isDev = devPriorityPorts.contains(item.port) || (item.port >= 3000 && item.port <= 12000)
+            results.append(ListeningPortEntry(
+                port: item.port,
+                pid: item.pid,
+                processName: item.processName,
+                address: item.address == "*" ? "0.0.0.0" : item.address,
+                isDevPort: isDev
+            ))
         }
 
         return results.sorted { lhs, rhs in
@@ -548,25 +493,7 @@ final class WorkloadsAndCleanupService {
     }
 
     private func directorySize(atPath path: String) -> UInt64 {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            return fileSize(atPath: path)
-        }
-        guard let enumerator = fm.enumerator(
-            at: URL(fileURLWithPath: path),
-            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey],
-            options: [.skipsPackageDescendants]
-        ) else { return 0 }
-
-        var total: UInt64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
-                  values.isRegularFile == true else { continue }
-            total += UInt64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-        }
-        return total
+        KernelProcessScanner.fastDirectorySize(atPath: path)
     }
 
     // MARK: - Background LaunchItems Auditor
@@ -596,7 +523,7 @@ final class WorkloadsAndCleanupService {
             }
         }
 
-        let psOutput = runSubprocess("/bin/ps", arguments: ["-axo", "comm"], timeout: 2.0) ?? ""
+        let runningExecNames = KernelProcessScanner.runningExecutableNames()
 
         let locations: [(String, LaunchItemScope)] = [
             ("\(home)/Library/LaunchAgents", .userAgent),
@@ -637,8 +564,12 @@ final class WorkloadsAndCleanupService {
                 let isRunning: Bool = {
                     if isDisabled { return false }
                     if runningLabels.contains(label) { return true }
-                    if !prog.isEmpty && psOutput.contains((prog as NSString).lastPathComponent) {
-                        return true
+                    if !prog.isEmpty {
+                        let progName = (prog as NSString).lastPathComponent
+                        if !progName.isEmpty && (runningExecNames.contains(progName)
+                            || (progName.count > 15 && runningExecNames.contains(String(progName.prefix(15))))) {
+                            return true
+                        }
                     }
                     return false
                 }()

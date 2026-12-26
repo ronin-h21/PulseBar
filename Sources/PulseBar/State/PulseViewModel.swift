@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import Darwin
 import ServiceManagement
 import Observation
 
@@ -18,14 +19,13 @@ final class PulseViewModel {
     var disk = DiskMetrics()
     var selfFootprint = SelfFootprint()
 
-    // Time-series history (ring buffers of 36 points)
-    var cpuHistory: [MetricPoint] = []
-    var memoryHistory: [MetricPoint] = []
-    var gpuHistory: [MetricPoint] = []
-    var netDownHistory: [MetricPoint] = []
-    var netUpHistory: [MetricPoint] = []
-    private var sampleCounter: Int = 0
+    // Fixed-capacity value-type ring buffers (36 points, zero heap reallocations or shifts)
     let maxHistory = 36
+    var cpuHistory = RingBuffer<Double>(capacity: 36)
+    var memoryHistory = RingBuffer<Double>(capacity: 36)
+    var gpuHistory = RingBuffer<Double>(capacity: 36)
+    var netDownHistory = RingBuffer<Double>(capacity: 36)
+    var netUpHistory = RingBuffer<Double>(capacity: 36)
 
     // Workloads & Cleanup
     var processes: [ProcessEntry] = []
@@ -289,8 +289,12 @@ final class PulseViewModel {
     private var isPollingMetrics = false
     private var isRefreshingWorkloads = false
 
-    // Cached App Icons by path
+    // Cached App Icons by path (single-rep 36x36px @2x CGImage-backed NSImage, capped at 64 entries)
+    private static let maxIconCacheEntries = 64
+    private static let iconColorSpace = CGColorSpaceCreateDeviceRGB()
     private var iconCache: [String: NSImage] = [:]
+    private var iconCacheOrder: [String] = []
+    @ObservationIgnored private let workspaceObserverBag = WorkspaceObserverBag()
 
     init() {
         self.clamshellSleep = ClamshellSleepController(helper: self.privilegedHelper)
@@ -623,15 +627,19 @@ final class PulseViewModel {
         selectedUninstallApp = nil
         isScanningLeftovers = false
         networkHealthReport = nil
-        // Immediately drop transient UI/process/cleanup/uninstaller caches so idle RAM stays rock-bottom
+        // Immediately drop transient UI/process/cleanup/uninstaller/icon caches so idle RAM stays rock-bottom
         iconCache.removeAll(keepingCapacity: false)
+        iconCacheOrder.removeAll(keepingCapacity: false)
         installedApps.removeAll(keepingCapacity: false)
         uninstallLeftovers.removeAll(keepingCapacity: false)
         processes.removeAll(keepingCapacity: false)
         listeningPorts.removeAll(keepingCapacity: false)
+        dockerContainers.removeAll(keepingCapacity: false)
         cleanupTargets.removeAll(keepingCapacity: false)
         launchItems.removeAll(keepingCapacity: false)
+        cpu.perCoreUsage.removeAll(keepingCapacity: false)
         switches.onPopoverClosed()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     func manualRefresh() {
@@ -691,6 +699,11 @@ final class PulseViewModel {
                 if self.isPopoverOpen && self.selectedTab == .workloads && (self.tickCount % 2 == 0) {
                     await self.refreshWorkloads(includePorts: true)
                 }
+
+                // Periodic idle MALLOC_SMALL magazine relief (~once per 60s when closed) prevents long-run heap fragmentation
+                if !self.isPopoverOpen && (self.tickCount % 20 == 0) {
+                    malloc_zone_pressure_relief(nil, 0)
+                }
             }
         }
         timer.resume()
@@ -699,11 +712,13 @@ final class PulseViewModel {
 
     private func observeSleepNotifications() {
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isSleeping = true }
+        let sleepToken = nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.isSleeping = true }
         }
-        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
+        workspaceObserverBag.add(sleepToken, center: nc)
+
+        let wakeToken = nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSleeping = false
                 let isOverviewVisible = self.isPopoverOpen && self.selectedTab == .overview
@@ -718,6 +733,7 @@ final class PulseViewModel {
                 )
             }
         }
+        workspaceObserverBag.add(wakeToken, center: nc)
     }
 
     // MARK: - Telemetry Polling
@@ -734,12 +750,13 @@ final class PulseViewModel {
 
         let sys = sysCollector
         let silicon = siliconCollector
+        let includeDetailedTelemetry = isPopoverOpen && selectedTab == .overview
 
         let snapshot = await Task.detached(priority: .utility) {
             autoreleasepool {
-                let cpuVal = sys.readCPU()
+                let cpuVal = sys.readCPU(includePerCore: includeDetailedTelemetry)
                 let memVal = sys.readMemory()
-                let netVal = sys.readNetwork()
+                let netVal = sys.readNetwork(includeDetails: includeDetailedTelemetry)
                 let upVal = sys.readUptime()
                 let selfVal = sys.readSelfFootprint()
 
@@ -798,21 +815,13 @@ final class PulseViewModel {
         let diskForAlert = (snapshot.7 != nil) ? self.disk : DiskMetrics()
         self.healthAlerts.evaluate(memory: self.memory, thermal: thermalForAlert, disk: diskForAlert)
 
-        sampleCounter += 1
-        appendHistory(&cpuHistory, value: cpu.totalPercent)
-        appendHistory(&memoryHistory, value: memory.pressurePercent)
-        appendHistory(&gpuHistory, value: gpu.deviceUtilization)
-        appendHistory(&netDownHistory, value: network.downloadBytesPerSec / 1024.0)
-        appendHistory(&netUpHistory, value: network.uploadBytesPerSec / 1024.0)
+        cpuHistory.append(cpu.totalPercent)
+        memoryHistory.append(memory.pressurePercent)
+        gpuHistory.append(gpu.deviceUtilization)
+        netDownHistory.append(network.downloadBytesPerSec / 1024.0)
+        netUpHistory.append(network.uploadBytesPerSec / 1024.0)
 
         onStatusBarUpdate?()
-    }
-
-    private func appendHistory(_ array: inout [MetricPoint], value: Double) {
-        array.append(MetricPoint(id: sampleCounter, value: value))
-        if array.count > maxHistory {
-            array.removeFirst(array.count - maxHistory)
-        }
     }
 
     func refreshWorkloads(includePorts: Bool = true) async {
@@ -827,9 +836,9 @@ final class PulseViewModel {
         }
 
         let svc = workloadService
-        async let procsTask = Task.detached(priority: .utility) { svc.fetchProcesses() }.value
-        async let containersTask = Task.detached(priority: .utility) { svc.fetchDockerContainers() }.value
-        async let portsTask = Task.detached(priority: .utility) { includePorts ? svc.fetchListeningPorts() : [] }.value
+        async let procsTask = Task.detached(priority: .utility) { autoreleasepool { svc.fetchProcesses() } }.value
+        async let containersTask = Task.detached(priority: .utility) { autoreleasepool { svc.fetchDockerContainers() } }.value
+        async let portsTask = Task.detached(priority: .utility) { autoreleasepool { includePorts ? svc.fetchListeningPorts() : [] } }.value
         async let ollamaTask = svc.fetchOllamaStatus()
 
         let (procs, containers, ports, ollama) = await (procsTask, containersTask, portsTask, ollamaTask)
@@ -848,9 +857,9 @@ final class PulseViewModel {
         let svc = workloadService
         let needProcessesForHeadline = (memory.health != .healthy || cpu.health != .healthy) && processes.isEmpty
         async let ollamaTask = svc.fetchOllamaStatus()
-        async let containersTask = Task.detached(priority: .utility) { svc.fetchDockerContainers() }.value
+        async let containersTask = Task.detached(priority: .utility) { autoreleasepool { svc.fetchDockerContainers() } }.value
         async let procsTask: [ProcessEntry]? = needProcessesForHeadline
-            ? Task.detached(priority: .utility) { svc.fetchProcesses() }.value
+            ? Task.detached(priority: .utility) { autoreleasepool { svc.fetchProcesses() } }.value
             : nil
 
         let (ollama, containers, procs) = await (ollamaTask, containersTask, procsTask)
@@ -874,17 +883,19 @@ final class PulseViewModel {
         Task {
             // Phase A: Scan & clean safe whitelisted caches/logs (skip trash if requiresFullDiskAccess) + flush DNS
             let (freedBytes, dnsFlushed, remainingCleanable, rescannedTargets) = await Task.detached(priority: .userInitiated) {
-                let targets = svc.scanCleanupTargets()
-                let safeTargets = targets.filter { !$0.requiresFullDiskAccess && $0.sizeBytes > 0 }
-                let freed = safeTargets.reduce(UInt64(0)) { $0 + svc.cleanTarget($1) }
-                let dnsOK = svc.flushDNSCache()
-                let afterTargets = svc.scanCleanupTargets()
-                let remaining = afterTargets.filter { !$0.requiresFullDiskAccess }.reduce(UInt64(0)) { $0 + $1.sizeBytes }
-                return (freed, dnsOK, remaining, afterTargets)
+                autoreleasepool {
+                    let targets = svc.scanCleanupTargets()
+                    let safeTargets = targets.filter { !$0.requiresFullDiskAccess && $0.sizeBytes > 0 }
+                    let freed = safeTargets.reduce(UInt64(0)) { $0 + svc.cleanTarget($1) }
+                    let dnsOK = svc.flushDNSCache()
+                    let afterTargets = svc.scanCleanupTargets()
+                    let remaining = afterTargets.filter { !$0.requiresFullDiskAccess }.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+                    return (freed, dnsOK, remaining, afterTargets)
+                }
             }.value
 
             // Phase B: Fresh processes & Ollama status concurrently for honest memory release options
-            async let procsTask = Task.detached(priority: .userInitiated) { svc.fetchProcesses() }.value
+            async let procsTask = Task.detached(priority: .userInitiated) { autoreleasepool { svc.fetchProcesses() } }.value
             async let ollamaTask = svc.fetchOllamaStatus()
             let (freshProcs, ollama) = await (procsTask, ollamaTask)
 
@@ -1037,7 +1048,7 @@ final class PulseViewModel {
         let session = popoverSessionID
         Task {
             let apps = await Task.detached(priority: .utility) {
-                svc.scanInstalledApps()
+                autoreleasepool { svc.scanInstalledApps() }
             }.value
             if self.popoverSessionID == session {
                 self.installedApps = apps
@@ -1054,7 +1065,7 @@ final class PulseViewModel {
         let targetID = app.id
         Task {
             let items = await Task.detached(priority: .userInitiated) {
-                svc.scanLeftovers(for: app)
+                autoreleasepool { svc.scanLeftovers(for: app) }
             }.value
             if self.selectedUninstallApp?.id == targetID {
                 self.uninstallLeftovers = items
@@ -1086,7 +1097,7 @@ final class PulseViewModel {
             self.isUninstallingApp = false
             if result.ok {
                 self.installedApps.removeAll { $0.id == app.id }
-                self.iconCache.removeValue(forKey: app.appPath)
+                self.evictCachedIcon(forKey: app.appPath)
                 self.selectedUninstallApp = nil
                 self.uninstallLeftovers.removeAll(keepingCapacity: false)
                 self.isScanningLeftovers = false
@@ -1107,8 +1118,11 @@ final class PulseViewModel {
         if let cached = iconCache[appPath] {
             return cached
         }
-        let thumb = uninstallerService.appIcon(for: appPath)
-        iconCache[appPath] = thumb
+        let thumb: NSImage = autoreleasepool {
+            let raw = uninstallerService.appIcon(for: appPath)
+            return downsampleIcon(raw, pointSize: 18)
+        }
+        storeCachedIcon(thumb, forKey: appPath)
         return thumb
     }
 
@@ -1185,7 +1199,9 @@ final class PulseViewModel {
         let svc = workloadService
 
         let (targets, items) = await Task.detached(priority: .utility) {
-            (svc.scanCleanupTargets(), svc.scanLaunchItems())
+            autoreleasepool {
+                (svc.scanCleanupTargets(), svc.scanLaunchItems())
+            }
         }.value
 
         self.cleanupTargets = targets
@@ -1200,49 +1216,68 @@ final class PulseViewModel {
 
     func icon(for process: ProcessEntry) -> NSImage {
         if let cached = iconCache[process.path] { return cached }
-        let raw: NSImage
-        if let running = NSRunningApplication(processIdentifier: process.id), let appIcon = running.icon {
-            raw = appIcon
-        } else if let appRange = process.path.range(of: ".app") {
-            let appBundlePath = String(process.path[..<appRange.upperBound])
-            raw = NSWorkspace.shared.icon(forFile: appBundlePath)
-        } else {
-            raw = NSWorkspace.shared.icon(forFile: process.path)
+        let thumb: NSImage = autoreleasepool {
+            let raw: NSImage
+            if let running = NSRunningApplication(processIdentifier: process.id), let appIcon = running.icon {
+                raw = appIcon
+            } else if let appRange = process.path.range(of: ".app") {
+                let appBundlePath = String(process.path[..<appRange.upperBound])
+                raw = NSWorkspace.shared.icon(forFile: appBundlePath)
+            } else {
+                raw = NSWorkspace.shared.icon(forFile: process.path)
+            }
+            // Downsample multi-rep 1024x1024 .icns bitmaps immediately to a single 36x36px (@2x 18pt) CGImage (~5 KB)
+            return downsampleIcon(raw, pointSize: 18)
         }
-        // Downsample 1024x1024 .icns bitmaps to crisp 36x36px (@2x 18pt) -> cuts icon RAM from ~56 MB to ~70 KB!
-        let thumb = downsampleIcon(raw, pointSize: 18)
-        iconCache[process.path] = thumb
+        storeCachedIcon(thumb, forKey: process.path)
         return thumb
     }
 
+    private func storeCachedIcon(_ image: NSImage, forKey key: String) {
+        if iconCache[key] == nil {
+            while iconCache.count >= Self.maxIconCacheEntries, !iconCacheOrder.isEmpty {
+                let oldest = iconCacheOrder.removeFirst()
+                iconCache.removeValue(forKey: oldest)
+            }
+            iconCacheOrder.append(key)
+        }
+        iconCache[key] = image
+    }
+
+    private func evictCachedIcon(forKey key: String) {
+        iconCache.removeValue(forKey: key)
+        iconCacheOrder.removeAll { $0 == key }
+    }
+
     private func downsampleIcon(_ source: NSImage, pointSize: CGFloat) -> NSImage {
-        let size = NSSize(width: pointSize, height: pointSize)
-        let px = Int(pointSize * 2)
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: px,
-            pixelsHigh: px,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            return source
-        }
-        rep.size = size
-        NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-            NSGraphicsContext.current = ctx
-            ctx.imageInterpolation = .high
+        autoreleasepool {
+            let size = NSSize(width: pointSize, height: pointSize)
+            let px = max(1, Int((pointSize * 2.0).rounded()))
+            guard let ctx = CGContext(
+                data: nil,
+                width: px,
+                height: px,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: Self.iconColorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return source
+            }
+            ctx.scaleBy(x: 2.0, y: 2.0)
+            ctx.interpolationQuality = .high
+
+            NSGraphicsContext.saveGraphicsState()
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.current = nsCtx
             source.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+
+            guard let cgImage = ctx.makeImage() else {
+                return source
+            }
+            return NSImage(cgImage: cgImage, size: size)
         }
-        NSGraphicsContext.restoreGraphicsState()
-        let out = NSImage(size: size)
-        out.addRepresentation(rep)
-        return out
     }
 
     func quitProcess(_ entry: ProcessEntry, force: Bool = false) {
@@ -1528,6 +1563,20 @@ final class PulseViewModel {
                     toast = nil
                 }
             }
+        }
+    }
+}
+
+private final class WorkspaceObserverBag: @unchecked Sendable {
+    private var entries: [(token: NSObjectProtocol, center: NotificationCenter)] = []
+
+    func add(_ token: NSObjectProtocol, center: NotificationCenter) {
+        entries.append((token, center))
+    }
+
+    deinit {
+        for entry in entries {
+            entry.center.removeObserver(entry.token)
         }
     }
 }

@@ -542,39 +542,7 @@ final class AppUninstallerService: Sendable {
     }
 
     private func computeItemSize(atPath path: String) -> UInt64 {
-        let fm = FileManager.default
-        let url = URL(fileURLWithPath: path)
-
-        if let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) {
-            if values.isSymbolicLink == true {
-                return UInt64(values.fileSize ?? 0)
-            }
-            if values.isDirectory != true {
-                return UInt64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-            }
-        }
-
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey],
-            options: []
-        ) else {
-            return 0
-        }
-
-        var total: UInt64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
-                continue
-            }
-            if values.isSymbolicLink == true {
-                enumerator.skipDescendants()
-                continue
-            }
-            guard values.isRegularFile == true else { continue }
-            total += UInt64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-        }
-        return total
+        KernelProcessScanner.fastDirectorySize(atPath: path)
     }
 
     private func hasFullDiskAccess() -> Bool {

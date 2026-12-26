@@ -103,22 +103,27 @@ struct PulseSwitch: View {
 // MARK: - Ultra-Light Pure Canvas Sparkline (Zero Charts.framework / Zero Per-Tick Animation Churn)
 
 struct SparklineChart: View {
-    let points: [MetricPoint]
+    let points: RingBuffer<Double>
     let tint: Color
     var maxValue: Double = 100
     var maxPoints: Int = 36
     var height: CGFloat = 34
 
     var body: some View {
-        let ceiling = max(maxValue, (points.map(\.value).max() ?? 1) * 1.15, 1)
+        var observedMax: Double = 1.0
+        for value in points where value > observedMax {
+            observedMax = value
+        }
+        let ceiling = max(maxValue, observedMax * 1.15, 1.0)
 
-        Canvas { context, size in
+        return Canvas { context, size in
             let w = size.width
             let h = size.height
-            let coords = computeCoords(width: w, height: h, ceiling: ceiling)
+            let count = points.count
+            guard count > 0, w > 0, h > 0 else { return }
 
-            if coords.count >= 2 {
-                let fillPath = smoothPath(coords: coords, closedAtBottom: h)
+            if count >= 2 {
+                let fillPath = smoothPath(width: w, height: h, ceiling: ceiling, closedAtBottom: h)
                 context.fill(
                     fillPath,
                     with: .linearGradient(
@@ -128,13 +133,14 @@ struct SparklineChart: View {
                     )
                 )
 
-                let strokePath = smoothPath(coords: coords, closedAtBottom: nil)
+                let strokePath = smoothPath(width: w, height: h, ceiling: ceiling, closedAtBottom: nil)
                 context.stroke(
                     strokePath,
                     with: .color(tint),
                     style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
                 )
-            } else if let only = coords.first {
+            } else {
+                let only = pointAt(0, width: w, height: h, ceiling: ceiling)
                 var line = Path()
                 line.move(to: CGPoint(x: 0, y: only.y))
                 line.addLine(to: CGPoint(x: w, y: only.y))
@@ -144,25 +150,23 @@ struct SparklineChart: View {
         .frame(height: height)
     }
 
-    private func computeCoords(width: CGFloat, height: CGFloat, ceiling: Double) -> [CGPoint] {
+    private func pointAt(_ idx: Int, width: CGFloat, height: CGFloat, ceiling: Double) -> CGPoint {
         let count = points.count
-        guard count > 0, width > 0, height > 0 else { return [] }
         let denom = CGFloat(max(1, maxPoints - 1))
         let startIdx = max(0, maxPoints - count)
         let topPad: CGFloat = 2.0
         let usableH = max(1, height - topPad * 2)
-
-        return points.enumerated().map { idx, pt in
-            let x = (CGFloat(startIdx + idx) / denom) * width
-            let norm = CGFloat(min(1.0, max(0.0, pt.value / ceiling)))
-            let y = topPad + (1.0 - norm) * usableH
-            return CGPoint(x: x, y: y)
-        }
+        let x = (CGFloat(startIdx + idx) / denom) * width
+        let norm = CGFloat(min(1.0, max(0.0, points[idx] / ceiling)))
+        let y = topPad + (1.0 - norm) * usableH
+        return CGPoint(x: x, y: y)
     }
 
-    private func smoothPath(coords: [CGPoint], closedAtBottom bottomY: CGFloat?) -> Path {
+    private func smoothPath(width: CGFloat, height: CGFloat, ceiling: Double, closedAtBottom bottomY: CGFloat?) -> Path {
         Path { path in
-            guard let first = coords.first else { return }
+            let count = points.count
+            guard count > 0 else { return }
+            let first = pointAt(0, width: width, height: height, ceiling: ceiling)
             if let bottomY {
                 path.move(to: CGPoint(x: first.x, y: bottomY))
                 path.addLine(to: first)
@@ -170,19 +174,20 @@ struct SparklineChart: View {
                 path.move(to: first)
             }
 
-            for i in 1..<coords.count {
-                let prev = coords[i - 1]
-                let curr = coords[i]
+            var prev = first
+            for i in 1..<count {
+                let curr = pointAt(i, width: width, height: height, ceiling: ceiling)
                 let midX = (prev.x + curr.x) * 0.5
                 path.addCurve(
                     to: curr,
                     control1: CGPoint(x: midX, y: prev.y),
                     control2: CGPoint(x: midX, y: curr.y)
                 )
+                prev = curr
             }
 
-            if let bottomY, let last = coords.last {
-                path.addLine(to: CGPoint(x: last.x, y: bottomY))
+            if let bottomY {
+                path.addLine(to: CGPoint(x: prev.x, y: bottomY))
                 path.closeSubpath()
             }
         }

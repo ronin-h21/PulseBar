@@ -69,82 +69,97 @@ final class AppleSiliconCollector {
     // MARK: - GPU via IOAccelerator PerformanceStatistics
 
     func readGPU() -> GPUMetrics {
-        var metrics = GPUMetrics()
-        guard let matching = IOServiceMatching("IOAccelerator") else { return metrics }
+        autoreleasepool {
+            var metrics = GPUMetrics()
+            guard let matching = IOServiceMatching("IOAccelerator") else { return metrics }
 
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+                return metrics
+            }
+            defer { IOObjectRelease(iterator) }
+
+            var service = IOIteratorNext(iterator)
+            while service != 0 {
+                defer {
+                    IOObjectRelease(service)
+                    service = IOIteratorNext(iterator)
+                }
+
+                if let cfRef = IORegistryEntryCreateCFProperty(
+                    service,
+                    "PerformanceStatistics" as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue(),
+                   CFGetTypeID(cfRef) == CFDictionaryGetTypeID() {
+                    let dict = cfRef as! CFDictionary
+                    if let dev = Self.cfNumber(in: dict, key: "Device Utilization %" as CFString) {
+                        metrics.deviceUtilization = dev.doubleValue
+                        metrics.available = true
+                    }
+                    if let ren = Self.cfNumber(in: dict, key: "Renderer Utilization %" as CFString) {
+                        metrics.rendererUtilization = ren.doubleValue
+                    }
+                    if let til = Self.cfNumber(in: dict, key: "Tiler Utilization %" as CFString) {
+                        metrics.tilerUtilization = til.doubleValue
+                    }
+                    if let alloc = Self.cfNumber(in: dict, key: "Alloc system memory" as CFString) {
+                        metrics.allocatedVRAMBytes = alloc.uint64Value
+                    }
+                    if let inUse = Self.cfNumber(in: dict, key: "In use system memory" as CFString) {
+                        metrics.inUseVRAMBytes = inUse.uint64Value
+                    }
+                    if metrics.available {
+                        break
+                    }
+                }
+            }
             return metrics
         }
-        defer { IOObjectRelease(iterator) }
+    }
 
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            defer {
-                IOObjectRelease(service)
-                service = IOIteratorNext(iterator)
-            }
-
-            if let propsRef = IORegistryEntryCreateCFProperty(
-                service,
-                "PerformanceStatistics" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue() as? [String: Any] {
-                if let dev = propsRef["Device Utilization %"] as? NSNumber {
-                    metrics.deviceUtilization = dev.doubleValue
-                    metrics.available = true
-                }
-                if let ren = propsRef["Renderer Utilization %"] as? NSNumber {
-                    metrics.rendererUtilization = ren.doubleValue
-                }
-                if let til = propsRef["Tiler Utilization %"] as? NSNumber {
-                    metrics.tilerUtilization = til.doubleValue
-                }
-                if let alloc = propsRef["Alloc system memory"] as? NSNumber {
-                    metrics.allocatedVRAMBytes = alloc.uint64Value
-                }
-                if let inUse = propsRef["In use system memory"] as? NSNumber {
-                    metrics.inUseVRAMBytes = inUse.uint64Value
-                }
-                if metrics.available {
-                    break
-                }
-            }
+    private static func cfNumber(in dict: CFDictionary, key: CFString) -> NSNumber? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else {
+            return nil
         }
-        return metrics
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? NSNumber
     }
 
     // MARK: - Thermal + Battery + Fan + Power
 
     /// Ultra-lightweight battery-only reader (only reads AppleSmartBattery, zero HID / SMC calls).
     func readSmartBatteryOnly() -> ThermalAndPowerMetrics {
-        var metrics = ThermalAndPowerMetrics()
-        readSmartBattery(into: &metrics)
-        return metrics
+        autoreleasepool {
+            var metrics = ThermalAndPowerMetrics()
+            readSmartBattery(into: &metrics)
+            return metrics
+        }
     }
 
     func readThermalAndPower() -> ThermalAndPowerMetrics {
-        var metrics = ThermalAndPowerMetrics()
+        autoreleasepool {
+            var metrics = ThermalAndPowerMetrics()
 
-        // 1. HID Thermal Sensors (Apple Silicon PMU tdie / TP*g / gas gauge)
-        readHIDTemperatures(into: &metrics)
+            // 1. HID Thermal Sensors (Apple Silicon PMU tdie / TP*g / gas gauge)
+            readHIDTemperatures(into: &metrics)
 
-        // 2. Battery & Adapter via AppleSmartBattery
-        readSmartBattery(into: &metrics)
+            // 2. Battery & Adapter via AppleSmartBattery
+            readSmartBattery(into: &metrics)
 
-        // 3. Fan RPM, System Power & Intel Temperature Fallback via AppleSMC
-        if smcOpened {
-            metrics.fanRPMs = readSMCFans()
-            if let pstr = readSMCFloat(key: "PSTR"), pstr > 1.0 && pstr < 250.0 {
-                metrics.systemPowerWatts = pstr
+            // 3. Fan RPM, System Power & Intel Temperature Fallback via AppleSMC
+            if smcOpened {
+                metrics.fanRPMs = readSMCFans()
+                if let pstr = readSMCFloat(key: "PSTR"), pstr > 1.0 && pstr < 250.0 {
+                    metrics.systemPowerWatts = pstr
+                }
+                if metrics.socPeakTempC == 0 {
+                    readSMCTemperatureFallback(into: &metrics)
+                }
             }
-            if metrics.socPeakTempC == 0 {
-                readSMCTemperatureFallback(into: &metrics)
-            }
+
+            return metrics
         }
-
-        return metrics
     }
 
     // MARK: - Private HID Thermal Reader
@@ -254,9 +269,15 @@ final class AppleSiliconCollector {
         initializeHIDCacheLocked()
         guard !cachedThermalSensors.isEmpty else { return }
 
-        var dieTemps: [Double] = []
-        var allSoCTemps: [Double] = []
-        var batteryTemps: [Double] = []
+        // Stack accumulators — zero heap array allocations per tick
+        var dieCount = 0
+        var dieSum = 0.0
+        var dieMax = 0.0
+        var allCount = 0
+        var allSum = 0.0
+        var allMax = 0.0
+        var batCount = 0
+        var batSum = 0.0
 
         for sensor in cachedThermalSensors {
             guard let evt = copyEvent(sensor.service, 15, 0, 0) else { continue } // kIOHIDEventTypeTemperature = 15
@@ -267,23 +288,33 @@ final class AppleSiliconCollector {
 
             switch sensor.kind {
             case .battery:
-                batteryTemps.append(temp)
+                batCount += 1
+                batSum += temp
             case .die:
-                dieTemps.append(temp)
-                allSoCTemps.append(temp)
+                dieCount += 1
+                dieSum += temp
+                if temp > dieMax { dieMax = temp }
+                allCount += 1
+                allSum += temp
+                if temp > allMax { allMax = temp }
             case .other:
-                allSoCTemps.append(temp)
+                allCount += 1
+                allSum += temp
+                if temp > allMax { allMax = temp }
             }
         }
 
-        let source = dieTemps.isEmpty ? allSoCTemps : dieTemps
-        metrics.sensorCount = source.count
-        if !source.isEmpty {
-            metrics.socPeakTempC = source.max() ?? 0
-            metrics.socAvgTempC = source.reduce(0, +) / Double(source.count)
+        if dieCount > 0 {
+            metrics.sensorCount = dieCount
+            metrics.socPeakTempC = dieMax
+            metrics.socAvgTempC = dieSum / Double(dieCount)
+        } else if allCount > 0 {
+            metrics.sensorCount = allCount
+            metrics.socPeakTempC = allMax
+            metrics.socAvgTempC = allSum / Double(allCount)
         }
-        if !batteryTemps.isEmpty {
-            metrics.batteryTempC = batteryTemps.reduce(0, +) / Double(batteryTemps.count)
+        if batCount > 0 {
+            metrics.batteryTempC = batSum / Double(batCount)
         }
     }
 
@@ -294,39 +325,39 @@ final class AppleSiliconCollector {
         guard service != 0 else { return }
         defer { IOObjectRelease(service) }
 
-        var propsUnmanaged: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &propsUnmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let props = propsUnmanaged?.takeRetainedValue() as? [String: Any] else {
-            return
+        // Read individual scalar properties instead of IORegistryEntryCreateCFProperties (avoids huge nested telemetry dicts)
+        func readNumber(_ key: CFString) -> NSNumber? {
+            IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber
         }
 
         metrics.hasBattery = true
-        metrics.batteryPercent = (props["CurrentCapacity"] as? Int) ?? 0
-        metrics.cycleCount = (props["CycleCount"] as? Int) ?? 0
-        metrics.isCharging = (props["IsCharging"] as? Bool) ?? false
-        metrics.externalConnected = (props["ExternalConnected"] as? Bool) ?? false
+        metrics.batteryPercent = readNumber("CurrentCapacity" as CFString)?.intValue ?? 0
+        metrics.cycleCount = readNumber("CycleCount" as CFString)?.intValue ?? 0
+        metrics.isCharging = readNumber("IsCharging" as CFString)?.boolValue ?? false
+        metrics.externalConnected = readNumber("ExternalConnected" as CFString)?.boolValue ?? false
 
-        if let rawMax = props["AppleRawMaxCapacity"] as? Double,
-           let design = props["DesignCapacity"] as? Double,
+        if let rawMax = readNumber("AppleRawMaxCapacity" as CFString)?.doubleValue,
+           let design = readNumber("DesignCapacity" as CFString)?.doubleValue,
            design > 0 {
             metrics.batteryHealthPercent = min(100.0, (rawMax / design) * 100.0)
         }
 
-        if let tempRaw = props["Temperature"] as? Double, tempRaw > 100 {
+        if let tempRaw = readNumber("Temperature" as CFString)?.doubleValue, tempRaw > 100 {
             let c = tempRaw / 100.0
             if metrics.batteryTempC == 0 {
                 metrics.batteryTempC = c
             }
         }
 
-        if let voltageMV = props["Voltage"] as? Double,
-           let ampMA = (props["InstantAmperage"] as? NSNumber)?.int64Value {
+        if let voltageMV = readNumber("Voltage" as CFString)?.doubleValue,
+           let ampMA = readNumber("InstantAmperage" as CFString)?.int64Value {
             // InstantAmperage is signed mA (can be negative when discharging)
             metrics.batteryPowerWatts = (voltageMV * Double(ampMA)) / 1_000_000.0
         }
 
-        if let adapter = props["AdapterDetails"] as? [String: Any],
-           let watts = adapter["Watts"] as? Int {
+        if let cfAdapter = IORegistryEntryCreateCFProperty(service, "AdapterDetails" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+           CFGetTypeID(cfAdapter) == CFDictionaryGetTypeID(),
+           let watts = Self.cfNumber(in: cfAdapter as! CFDictionary, key: "Watts" as CFString)?.intValue {
             metrics.adapterWatts = watts
         }
     }
@@ -381,7 +412,16 @@ final class AppleSiliconCollector {
         return val
     }
 
-    private func readSMCRaw(key: String) -> (dataType: UInt32, dataSize: UInt32, bytes: [UInt8])? {
+    private struct SMCRawValue {
+        let dataType: UInt32
+        let dataSize: UInt32
+        let b0: UInt8
+        let b1: UInt8
+        let b2: UInt8
+        let b3: UInt8
+    }
+
+    private func readSMCRaw(key: String) -> SMCRawValue? {
         guard smcOpened else { return nil }
         var input = SMCKeyData()
         var output = SMCKeyData()
@@ -404,28 +444,34 @@ final class AppleSiliconCollector {
             return nil
         }
 
-        let rawBytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(Int(dataSize))) }
-        return (dataType, dataSize, rawBytes)
+        return SMCRawValue(
+            dataType: dataType,
+            dataSize: dataSize,
+            b0: output.bytes.0,
+            b1: output.bytes.1,
+            b2: output.bytes.2,
+            b3: output.bytes.3
+        )
     }
 
     private func readSMCFloat(key: String) -> Double? {
-        guard let (dataType, size, bytes) = readSMCRaw(key: key) else { return nil }
+        guard let raw = readSMCRaw(key: key) else { return nil }
         let fltType = fourCC("flt ")
         let fpe2Type = fourCC("fpe2")
         let sp78Type = fourCC("sp78")
         let ui8Type = fourCC("ui8 ")
 
-        if dataType == fltType && size == 4 {
-            let bits = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
+        if raw.dataType == fltType && raw.dataSize == 4 {
+            let bits = UInt32(raw.b0) | (UInt32(raw.b1) << 8) | (UInt32(raw.b2) << 16) | (UInt32(raw.b3) << 24)
             return Double(Float(bitPattern: bits))
-        } else if dataType == fpe2Type && size == 2 {
-            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
-            return Double(raw) / 4.0
-        } else if dataType == sp78Type && size == 2 {
-            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-            return Double(raw) / 256.0
-        } else if dataType == ui8Type && size >= 1 {
-            return Double(bytes[0])
+        } else if raw.dataType == fpe2Type && raw.dataSize == 2 {
+            let val = (UInt16(raw.b0) << 8) | UInt16(raw.b1)
+            return Double(val) / 4.0
+        } else if raw.dataType == sp78Type && raw.dataSize == 2 {
+            let val = Int16(bitPattern: (UInt16(raw.b0) << 8) | UInt16(raw.b1))
+            return Double(val) / 256.0
+        } else if raw.dataType == ui8Type && raw.dataSize >= 1 {
+            return Double(raw.b0)
         }
         return nil
     }
@@ -433,24 +479,31 @@ final class AppleSiliconCollector {
     /// Intel Mac fallback when Apple Silicon HID thermal sensors are unavailable.
     private func readSMCTemperatureFallback(into metrics: inout ThermalAndPowerMetrics) {
         let keys = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC", "TPCD"]
-        var temps: [Double] = []
+        var count = 0
+        var sum = 0.0
+        var peak = 0.0
         for key in keys {
             if let t = readSMCFloat(key: key), t > 15.0 && t < 120.0 {
-                temps.append(t)
+                count += 1
+                sum += t
+                if t > peak { peak = t }
             }
         }
-        guard !temps.isEmpty else { return }
-        metrics.sensorCount = temps.count
-        metrics.socPeakTempC = temps.max() ?? 0
-        metrics.socAvgTempC = temps.reduce(0, +) / Double(temps.count)
+        guard count > 0 else { return }
+        metrics.sensorCount = count
+        metrics.socPeakTempC = peak
+        metrics.socAvgTempC = sum / Double(count)
     }
 
     private func readSMCFans() -> [Int] {
         guard let countDouble = readSMCFloat(key: "FNum") else { return [] }
         let fanCount = min(4, max(0, Int(countDouble)))
+        guard fanCount > 0 else { return [] }
         var rpms: [Int] = []
+        rpms.reserveCapacity(fanCount)
+        let fanKeys = ["F0Ac", "F1Ac", "F2Ac", "F3Ac"]
         for i in 0..<fanCount {
-            if let rpm = readSMCFloat(key: "F\(i)Ac") {
+            if let rpm = readSMCFloat(key: fanKeys[i]) {
                 rpms.append(max(0, Int(rpm.rounded())))
             }
         }
